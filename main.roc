@@ -8,7 +8,7 @@ app [Context, program] {
 	rook: "https://github.com/dangdennis/rook/releases/download/rook-0.3.0/9fKELTHaLBRqZQWRidEmswTueNToFs6r4sJnC4yapwc.tar.zst",
 	serve: "https://github.com/dangdennis/rook/releases/download/rook-server-0.3.1/9wT2XuR8MqRHPg4bgYYcYzpCRc237yjE7vT44fkid8ZF.tar.zst",
 	sql: "https://github.com/dangdennis/rook/releases/download/rook-sql-0.3.1/68cvCEV1BgUGDzQr2AGEmJhgRfqY9E3F4L1RBvWAGkCC.tar.zst",
-	webhook: "https://github.com/dangdennis/rook/releases/download/rook-webhook-0.3.1/Fs5cGFUgdYGPk6SjbCzXRXoMhLu48UNazDk46XcwjS8Z.tar.zst",
+	webhook: "https://github.com/dangdennis/rook/releases/download/rook-webhook-0.3.1/CYT92o9tZhLnL6wV6tmPfrCdzEFVCZSnCTFjswWQnrc.tar.zst",
 }
 
 import pf.Env
