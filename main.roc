@@ -3,9 +3,9 @@ app [Context, program] {
 	authdb: "build/libraries/rook-auth-sqlite/main.roc",
 	jobs: "build/libraries/rook-jobs/main.roc",
 	mcp: "build/libraries/rook-mcp/main.roc",
-	pf: platform "build/web/main.roc",
+	pf: platform "https://github.com/dangdennis/rook/releases/download/rook-web-0.1-f469251/7rhu4DkuMb9V6ToFvQfHM9cpXhQQuXz9EKGkdC8qZGKo.tar.zst",
 	roc: "nightly-2026-12-26-fe36e5c",
-	rook: "build/libraries/rook/main.roc",
+	rook: "https://github.com/dangdennis/rook/releases/download/rook-0.3.0/9fKELTHaLBRqZQWRidEmswTueNToFs6r4sJnC4yapwc.tar.zst",
 	serve: "build/libraries/rook-server/main.roc",
 	sql: "build/libraries/rook-sql/main.roc",
 }

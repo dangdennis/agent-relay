@@ -416,8 +416,10 @@ def run():
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
-        folder = Path(d) / "scripts"
-        folder.mkdir()
-        (folder / "callback.py").symlink_to(Path("tests/receiver.py").resolve())
+        # The upgrade fixture also supports the previous helper path.
+        for name in ("webhook", "scripts"):
+            folder = Path(d) / name
+            folder.mkdir()
+            (folder / "callback.py").symlink_to(Path("tests/receiver.py").resolve())
         env["RELAY_DB"] = d + "/relay.sqlite3"
         run()

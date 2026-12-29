@@ -1,6 +1,6 @@
 # Next engineering session
 
-**Milestone 1 is awaiting consumer validation.** Read [AGENTS.md](AGENTS.md), [the developer guide](docs/development.md) and [the plan](PLAN.md). Run `scripts/setup` and `scripts/check` from the checkout root. The local suite covers the relay with two synthetic clients. Keep real account details out of the public repo.
+**Milestone 1 is awaiting consumer validation.** Read [AGENTS.md](AGENTS.md), [the developer guide](docs/development.md) and [the plan](PLAN.md). Run `mise trust`, `mise install`, `mise run setup` and `mise run check` from the checkout root. The local suite covers the relay with two synthetic clients. Keep real account details out of the public repo.
 
 1. Verify the authorized deployment revision, health, OAuth discovery, mounted volume and backups. Follow [deployment and recovery](docs/deployment.md).
 2. Follow [connector setup](docs/agent-instructions.md) in separate browser profiles. Check identity and permissions. Rescan existing clients after capability changes. Verify subscriptions and expiration in each signed-in console.

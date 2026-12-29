@@ -6,7 +6,7 @@ This is a public, single-owner MCP relay for two mailbox identities. Preserve th
 
 - Read [the developer guide](docs/development.md) for commands and file ownership. Check [HANDOFF.md](HANDOFF.md) and [PLAN.md](PLAN.md) for the current milestone.
 - Stay within the two-agent validation phase until [consumer acceptance](docs/platform-validation.md) passes or the owner changes scope. Keep mock, transport and unattended consumer results separate.
-- Use the pinned Roc and Rook releases in `scripts/setup`. Keep upstream changes in `scripts/events.patch`. Leave generated dependencies in `build/` untouched.
+- Use the pinned Roc and Rook releases in `mise.toml` and `main.roc`. Keep upstream changes in `patches/rook-mcp-events.patch`. Leave generated dependencies in `build/` untouched.
 
 ## Invariants
 
@@ -19,6 +19,6 @@ This is a public, single-owner MCP relay for two mailbox identities. Preserve th
 
 ## Before handing off
 
-Run `scripts/setup` on a fresh checkout or after dependency changes. Format with `build/roc/roc fmt ./*.roc`, run `scripts/check` and inspect `git diff --check` and the staged diff. Add a regression test at the affected boundary. For persistence changes run the previous-binary test in the developer guide. Report any skipped checks.
+Run `mise trust`, `mise install` and `mise run setup` on a fresh checkout or after dependency changes. Format with `mise exec -- roc fmt ./*.roc`, run `mise run check` and inspect `git diff --check` and the staged diff. Add a regression test at the affected boundary. For persistence changes run the previous-binary test in the developer guide. Report any skipped checks.
 
 Update the relevant guides when commands or contracts change. Follow [deployment and recovery](docs/deployment.md) for authorized releases. A push to a linked production branch can deploy immediately.

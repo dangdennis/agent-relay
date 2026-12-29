@@ -2,6 +2,9 @@
 !Dockerfile
 !*.roc
 !LICENSE
-!scripts/
+!mise.toml
+!patches/
+!webhook/
+!deploy/
 !tests/
 **/__pycache__

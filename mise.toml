@@ -1,0 +1,66 @@
+[tools."http:roc"]
+version = "nightly-2026-12-26-fe36e5c"
+url = "https://github.com/roc-lang/nightlies/releases/download/nightly-2026-12-26-fe36e5c/roc_nightly-linux_x86_64-2026-12-26-fe36e5c.tar.gz"
+checksum = "sha256:0ce394d15a629320b77a0445e246f66fff082b0ca9caa828afd799abdd27cc1d"
+strip_components = 1
+
+[tasks.setup]
+shell = "bash -eo pipefail -c"
+description = "Prepare Rook's source-only libraries and resolve Roc packages"
+run = '''
+set -eu
+if [ ! -d build/rook/.git ]; then
+    git clone --depth 1 --branch v0.3.0 https://github.com/dangdennis/rook.git build/rook
+fi
+test "$(git -C build/rook rev-parse HEAD)" = d45a7b7d09e04d949dcba8a7bc9f9c1a828e2465
+git -C build/rook archive HEAD libraries/rook-{auth,auth-sqlite,jobs,mcp,server,sql} | tar -xC build
+# These libraries use relative imports in the monorepo. Share the app's published core.
+core=$(awk -F'"' '/rook: / {print $2}' main.roc)
+sed -i "s|rook: \".*/rook/main.roc\"|rook: \"$core\"|" build/libraries/rook-*/main.roc build/libraries/rook-jobs/plan/main.roc
+git apply --unidiff-zero patches/rook-mcp-events.patch
+roc deps main.roc
+'''
+
+[tasks.rook]
+description = "Install the optional Rook CLI for roc run rook"
+run = "roc install rook https://github.com/dangdennis/rook/releases/download/v0.3.0/rsRqQaoadJtAUFSgAu6hh3fEdZf9Wjyqo7PTW1kaz6m.tar.zst"
+
+[tasks.build]
+description = "Build the Linux relay"
+run = "roc build --opt=dev --output=build/relay main.roc"
+
+[tasks.check]
+description = "Run the same checks as the Docker builder"
+run = [
+    "roc fmt --check ./*.roc",
+    "roc check main.roc",
+    "roc test main.roc",
+    { task = "build" },
+    "/usr/bin/python3 -I tests/test_callback.py",
+    "/usr/bin/python3 -I tests/smoke.py",
+]
+
+[tasks.credentials]
+hide = true
+run = '''
+set -euC
+umask 077
+mkdir -p build/local
+cd build/local
+if [ ! -f credentials.json ]; then
+    if [ -f relay.sqlite3 ]; then
+        echo "Restore build/local/credentials.json or move build/local aside first." >&2
+        exit 1
+    fi
+    printf '{\n  "DOT_PASSWORD":"%s",\n  "DUET_PASSWORD":"%s",\n  "SECRET_KEY":"%s",\n  "WEBHOOK_ENCRYPTION_KEY":"%s"\n}\n' \
+        "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > credentials.json
+fi
+'''
+
+[tasks.dev]
+description = "Serve a local mailbox with private credentials in build/local"
+depends = ["credentials"]
+env._.file = "build/local/credentials.json"
+env.RELAY_LOCAL = "1"
+env.RELAY_DB = "build/local/relay.sqlite3"
+run = "umask 077 && exec roc run --opt=dev main.roc"

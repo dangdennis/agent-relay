@@ -104,7 +104,7 @@ string = |obj, name| (obj.get(name) ?? Null).as_str() ?? ""
 callback! : Str => Try(Str, [Callback])
 callback! = |input| {
 	key = Env.var_str!("WEBHOOK_ENCRYPTION_KEY") ? |_| Callback
-	out = Cmd.new_str("/usr/bin/python3").args_str(["-I", "scripts/callback.py"]).clear_envs().env_str("WEBHOOK_ENCRYPTION_KEY", key).env_str("CALLBACK_INPUT", input).with_timeout_millis(8000).exec_output!() ? |_| Callback
+	out = Cmd.new_str("/usr/bin/python3").args_str(["-I", "webhook/callback.py"]).clear_envs().env_str("WEBHOOK_ENCRYPTION_KEY", key).env_str("CALLBACK_INPUT", input).with_timeout_millis(8000).exec_output!() ? |_| Callback
 	Ok(out.stdout_utf8)
 }
 
