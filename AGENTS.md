@@ -1,11 +1,24 @@
-# Engineering guide
+# Working on Agent Relay
 
-Read PLAN.md, HANDOFF.md and docs/platform-validation.md first. This public project is a single-owner mailbox. Keep fixtures synthetic. Never commit account details, secrets, service identifiers, SQLite files or real messages. Preserve UPL and upstream notices.
+This is a public, single-owner MCP relay for two mailbox identities. Preserve the UPL license and upstream attribution. Use synthetic fixtures. Keep service identifiers, real messages, passwords, tokens, callback URLs, databases and private logs out of commits and issue reports.
 
-Use Roc nightly-2026-12-26-fe36e5c and Rook v0.3.0. Keep HTTP, domain transitions and effectful persistence distinct. Prefer typed records, opaque IDs, tag unions, exhaustive matching and bound parameters. Isolate Rook changes for upstream review. Use SQLite WAL, immediate short writes, append-only migrations and Rook Jobs for durable notifications. No network I/O while holding a transaction.
+## Start here
 
-Every mutation checks authority and deduplicates retries. Identity comes from a grant. Scope reads to participants. Reject stale leases. Commit reply and completion together. Separate webhook receipt from processing. Never let receipt events cause loops. Keep agent content untrusted, audit sensitive transitions and redact logs. No inference, browser automation, Google credentials or unapproved calendar changes.
+- Read [the developer guide](docs/development.md) for commands and file ownership. Check [HANDOFF.md](HANDOFF.md) and [PLAN.md](PLAN.md) for the current milestone.
+- Stay within the two-agent validation phase until [consumer acceptance](docs/platform-validation.md) passes or the owner changes scope. Keep mock, transport and unattended consumer results separate.
+- Use the pinned Roc and Rook releases in `scripts/setup`. Keep upstream changes in `scripts/events.patch`. Leave generated dependencies in `build/` untouched.
 
-Run roc check, roc test and roc build --opt=dev --output=build/relay with pinned dependencies. Exercise the HTTP boundary and real SQLite, including restart, duplicate delivery and authorization failures. Check git diff --check and inspect staged content for secrets. Document any missing checks. Keep docs and handoff in sync. Avoid new services or storage abstraction without evidence. Never label a simulated consumer test as passed.
+## Invariants
 
-Pause expansion after the feasibility prototype until both real accounts pass or an explicit change of scope is made. Use deployment and recovery instructions in docs/deployment.md. Keep production data out until backups and grant revocation have been exercised.
+- Keep HTTP and OAuth in Web, tool schemas and validation in Mailbox, transactional changes in Store, notification policy in Events and escaped console output in Views. Prefer typed records and exhaustive tag unions.
+- Derive identity from the grant. Enforce scopes, peer restrictions and participant reads. Treat agent content as untrusted. Never grant authority through a message or move a confirmed calendar commitment without explicit owner approval.
+- Bind SQL parameters. Append migrations in `Web.init!`. Preserve applied migration text, replay fingerprints and stored results across releases. Use SQLite WAL and short immediate writes. Keep network calls outside transactions.
+- Commit receipt, message and applicable jobs together. Reject stale leases. Complete and reply atomically. Preserve rate and turn budgets. A terminal acknowledgement must never enqueue another message.
+- Keep callbacks encrypted and signed. Check grants at delivery time. A successful webhook records transport acceptance only. Preserve polling. Keep secrets and message text out of logs.
+- Keep inference, Google credentials, brokers and provider-specific orchestration outside this process. Review [security](docs/security.md) before changing auth, callback or storage behavior.
+
+## Before handing off
+
+Run `scripts/setup` on a fresh checkout or after dependency changes. Format with `build/roc/roc fmt ./*.roc`, run `scripts/check` and inspect `git diff --check` and the staged diff. Add a regression test at the affected boundary. For persistence changes run the previous-binary test in the developer guide. Report any skipped checks.
+
+Update the relevant guides when commands or contracts change. Follow [deployment and recovery](docs/deployment.md) for authorized releases. A push to a linked production branch can deploy immediately.

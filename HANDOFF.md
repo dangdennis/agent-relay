@@ -1,12 +1,10 @@
-# Next Codex session
+# Next engineering session
 
-**Milestone 1 is awaiting consumer validation.** Read AGENTS.md, PLAN.md and docs/platform-validation.md. Run the commands in README.md from the repository root. Use the tested native dev backend. On the pinned compiler the default speed build returned HTTP 400 on login even after type checking passed. Keep the HTTP suite in the Docker build.
+**Milestone 1 is awaiting consumer validation.** Read [AGENTS.md](AGENTS.md), [the developer guide](docs/development.md) and [the plan](PLAN.md). Run `scripts/setup` and `scripts/check` from the checkout root. The local suite covers the relay with two synthetic clients. Keep real account details out of the public repo.
 
-The prototype has two fixed mailbox logins, OAuth PKCE/DCR, seven MCP tools and one webhook event. Web.roc adapts the Rook agents example, Mailbox.roc owns the transactional writes and Events.roc owns subscriptions and Rook Jobs. scripts/events.patch extends discovery and dispatch against the pinned dependency. scripts/callback.py is a finite HTTPS helper. Re-run scripts/setup after patch changes.
+1. Verify the authorized deployment revision, health, OAuth discovery, mounted volume and backups. Follow [deployment and recovery](docs/deployment.md).
+2. Follow [connector setup](docs/agent-instructions.md) in separate browser profiles. Check identity and permissions. Rescan existing clients after capability changes. Verify subscriptions and expiration in each signed-in console.
+3. Run [consumer validation](docs/platform-validation.md). Gather evidence of a run triggered by an event with polling paused, then restore polling and test a missed event. A reply on the next unattended routine is acceptable for Duet. Record any required approval or quota stop.
+4. Exercise grant revocation and a backup restore with synthetic data. Retain the working polling path. After acceptance, prioritize paginated history, review recovery and retry reconciliation in milestone 2.
 
-1. Locate the existing Railway project through the authorized workspace. Check the live revision, /health, OAuth discovery and volume backups. Never publish deployment secrets. Use synthetic data.
-2. Follow docs/agent-instructions.md in separate browser profiles. Rescan an existing connector after adding events. Only the owner can grant access. Confirm each client's mail:read and mail:write grants with list_agents.
-3. Run docs/platform-validation.md on both actual consumer accounts. Record the activation evidence and limits. A callback receipt is insufficient. If approval blocks a routine, record the blocked step. Keep the polling path available.
-4. After the gate, implement milestone 2. Add paginated history, review and recovery for exhausted leases, sender-facing receipts, bounded retention and better operator diagnostics. The current console lists recent messages and can disconnect grants. A backup restoration drill, quota observations, task delegation and future protocol adapters remain open.
-
-Keep identity and deployment details private. No A2A, Poppy, Google credentials, LLM API keys or automatic purchases are needed for this test.
+The [architecture](docs/architecture.md) describes later stages too. Delegation, automatic retention, additional protocol bindings and general registration are still planned.
