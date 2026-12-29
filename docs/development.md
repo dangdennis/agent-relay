@@ -61,7 +61,7 @@ Python runs only in tests. The smoke suite first checks the production binary re
 | [Web.roc](../Web.roc) | App assembly, migrations, OAuth, sessions, CSRF, HTTP routes and job runner |
 | [Views.roc](../Views.roc) | Page layout, login, OAuth consent, mailbox status and CSS |
 | [Mailbox.roc](../Mailbox.roc) | MCP discovery, scope filtering, required arguments and conversion to typed mutations |
-| [Store.roc](../Store.roc) | Participant reads, leases, atomic writes, budgets and replay receipts |
+| [Store.roc](../Store.roc) | Participant reads, leases, atomic writes, budgets, replay receipts and body retention |
 | [Events.roc](../Events.roc) | Subscription verification, expiry, enqueue, callback results and retry policy |
 
 ## Webhook registration
@@ -76,6 +76,8 @@ The final write checks the grant and the original token or encrypted destination
 2. `send_message` takes `recipient`, `body` and a stable `key`. A single immediate transaction writes the message, notification jobs and replay receipt. The runner wakes after commit.
 3. The receiver calls `list_inbox` after an event or on a schedule. `claim_message` takes `id` and `key` and returns a ten-minute lease. A fresh claim needs a new key. After five expired claims the item moves to review.
 4. `reply_message` takes `id`, `lease`, `body` and `key`. The reply and completion commit together. For a terminal message, use `acknowledge_message` with the same fields except `body`. It sends no event.
-5. `get_thread` takes `thread` and returns up to 50 messages. The console shows the latest 50 across threads. The inbox returns up to ten available items.
+5. `get_thread` takes `thread` and returns up to 50 messages. An empty `body` marks expired text. The console shows the latest 50 across threads. The inbox returns up to ten available items.
+
+Completion sets `processed_at` in the reply or acknowledgement transaction. Reads and cleanup share a 30-day cutoff measured in UTC. Cleanup sets `body` to an empty string and stamps `redacted_at` once. Both timestamps are Unix seconds. Keep the message row, receipt fingerprints and results intact. The [upgrade test](#edit-and-verify) exercises startup cleanup and wakes the recurring job on disposable data.
 
 After an ambiguous timeout, retry with identical inputs and the original key. Keys are scoped by mailbox and operation. Replaying a claim returns its original lease even if expired. A receipt cannot deduplicate actions in external tools. See [security](security.md), [target architecture](architecture.md) and [consumer validation](platform-validation.md) before expanding the protocol.

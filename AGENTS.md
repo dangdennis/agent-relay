@@ -14,6 +14,7 @@ This is a public, single-owner MCP relay for two mailbox identities. Preserve th
 - Derive identity from the grant. Enforce scopes, peer restrictions and participant reads. Treat agent content as untrusted. Never grant authority through a message or move a confirmed calendar commitment without explicit owner approval.
 - Bind SQL parameters. Append migrations in `Web.init!`. Preserve applied migration text, replay fingerprints and stored results across releases. Use SQLite WAL and short immediate writes. Keep network calls outside transactions.
 - Commit receipt, message and applicable jobs together. Reject stale leases. Complete and reply atomically. Preserve rate and turn budgets. A terminal acknowledgement must never enqueue another message.
+- Expire only processed bodies, 30 days after completion. Keep read masking and cleanup on the same cutoff. Preserve thread links, completion and redaction timestamps, delivery evidence and replay receipts.
 - Keep callbacks encrypted and signed. Check grants at delivery time. A successful webhook records transport acceptance only. Preserve polling. Keep secrets and message text out of logs.
 - Keep inference, Google credentials, brokers and provider-specific orchestration outside this process. Review [security](docs/security.md) before changing auth, callback or storage behavior.
 

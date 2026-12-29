@@ -7,4 +7,4 @@
 3. Run [consumer validation](docs/platform-validation.md). Gather evidence of a run triggered by an event with polling paused, then restore polling and test a missed event. A reply on the next unattended routine is acceptable for Duet. Record any required approval or quota stop.
 4. Exercise grant revocation and a backup restore with synthetic data. Retain the working polling path. After acceptance, prioritize paginated history, review recovery and retry reconciliation in milestone 2.
 
-The [architecture](docs/architecture.md) describes later stages too. Delegation, automatic retention, additional protocol bindings and general registration are still planned.
+Review [processed-message retention](docs/deployment.md#message-retention) before upgrading to migration 7. The [architecture](docs/architecture.md) describes later stages too. Delegation, additional protocol bindings and general registration are still planned.

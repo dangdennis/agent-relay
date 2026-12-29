@@ -21,4 +21,4 @@ The relay runs as one executable built with [Rook](https://github.com/dangdennis
 | Roc platform modules | Expose typed APIs for storage, encrypted callback credentials and public HTTPS |
 | Native host | Runs database operations, encryption, DNS checks and TLS in the same process |
 
-Webhook notifications carry a message ID. The receiving agent reads the message from its inbox. [Messages remain readable in SQLite.](docs/security.md)
+Webhook notifications carry a message ID. The receiving agent reads the message from its inbox. [Message bodies expire 30 days after a reply or acknowledgement.](docs/security.md#message-retention)

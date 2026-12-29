@@ -61,8 +61,10 @@ Web :: [].{
 				{ version: 4, statements: SqliteAuth.oauth_index },
 				{ version: 5, statements: Jobs.schema },
 				{ version: 6, statements: Events.schema },
+				{ version: 7, statements: Store.retention_schema },
 			],
 		) ? |_| Fail("cannot migrate ${file}")
+		SQLite.query(Store.redact_sql).execute!(SQLite.pool(db), {}) ? |_| Fail("cannot apply message retention")
 		site = if local {
 			Deployment.local({ keys, csp: Csp.same_origin })
 		} else {
@@ -88,7 +90,8 @@ Web :: [].{
 			throttle: SqliteAuth.throttle(db),
 		}) ? |_| Fail("agents need an HTTPS origin")
 		csrf = { ..Csrf.config(site.session()), exempt: OAuth.csrf_exempt.append("/mcp") }
-		runner = Runner.start!({ ..Runner.defaults, every: Duration.seconds(15) }) ? |_| Fail("job runner start failed")
+		schedules = [{ name: "retention", stage: "retention", every: Duration.minutes(15), input: "" }]
+		runner = Runner.start!({ ..Runner.defaults, every: Duration.seconds(15), schedules }) ? |_| Fail("job runner start failed")
 		Ok({ db, site, csrf, accounts: $accounts, agents, runner, callback })
 	}
 
@@ -131,7 +134,13 @@ pages = [
 			Ok(Res.redirect("/login"))
 		},
 	),
-	Runner.action(|ctx, job| Events.step!(ctx.db, ctx.callback, job)),
+	Runner.action(
+		|ctx, job| match job.stage {
+			"retention" => { next: Complete, writes: [Sql(Store.redact_sql)] }
+			"notify" => Events.step!(ctx.db, ctx.callback, job)
+			_ => { next: Fail("unknown job stage"), writes: [] }
+		},
+	),
 	Route.get("/health").handle(
 		|i| {
 			count : I64

@@ -6,7 +6,7 @@ import sql.SQLite
 import Events
 
 Store :: [].{
-	# Migration 1 is immutable. Append new migrations in Web.init!.
+	# Applied migrations are immutable. Append new migrations in Web.init!.
 	schema : List(Str)
 	schema = [
 		"CREATE TABLE messages(id TEXT PRIMARY KEY, thread TEXT NOT NULL, parent TEXT UNIQUE, sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch()), state TEXT NOT NULL DEFAULT 'pending', lease TEXT, until_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, CHECK(sender<>recipient), CHECK(state IN ('pending','claimed','processed','review'))) STRICT",
@@ -14,6 +14,24 @@ Store :: [].{
 		"CREATE INDEX conversation ON messages(thread,created)",
 		"CREATE TABLE receipts(actor TEXT NOT NULL, op TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch()), PRIMARY KEY(actor,op,key)) STRICT",
 	]
+
+	# A reply creates a child in the completion transaction. A terminal ack
+	# records the completed ID in its receipt. Never age a body from send time.
+	retention_schema : List(Str)
+	retention_schema = [
+		"ALTER TABLE messages ADD COLUMN processed_at INTEGER",
+		"ALTER TABLE messages ADD COLUMN redacted_at INTEGER",
+		backfill_replies,
+		backfill_acks,
+		# Without completion evidence, give the message a full window from upgrade.
+		"UPDATE messages SET processed_at=unixepoch() WHERE state='processed' AND processed_at IS NULL",
+		"CREATE INDEX retention_due ON messages(processed_at) WHERE state='processed' AND redacted_at IS NULL",
+	]
+
+	# Leave the envelope, claim count and all receipts intact for audit and replay.
+	redact_sql =
+		\\UPDATE messages SET body='',redacted_at=unixepoch()
+		\\WHERE redacted_at IS NULL AND ${expired}
 
 	Message : { id : Str, thread : Str, parent : Str, sender : Str, recipient : Str, body : Str, created : I64, state : Str }
 
@@ -23,7 +41,7 @@ Store :: [].{
 	history! = |db, owner| SQLite.query(history_sql).all!(SQLite.pool(db), { owner, cap: 50.I64 })
 
 	history_sql =
-		\\SELECT datetime(m.created,'unixepoch') AS at, m.sender,m.recipient,m.body,m.attempts,
+		\\SELECT datetime(m.created,'unixepoch') AS at, m.sender,m.recipient,${visible_body},m.attempts,
 		\\${effective_state},
 		\\    coalesce((SELECT status FROM delivery_attempts
 		\\        WHERE event = 'evt_' || m.id || '_' || sid ORDER BY rowid DESC LIMIT 1),
@@ -80,7 +98,22 @@ Store :: [].{
 	}
 }
 
-# Expiry is computed on read so idle mailboxes require no maintenance process.
+backfill_replies =
+	\\UPDATE messages AS m SET processed_at=child.created
+	\\FROM messages AS child WHERE m.state='processed' AND m.id=child.parent
+
+backfill_acks =
+	\\UPDATE messages AS m SET processed_at=r.created FROM receipts AS r
+	\\WHERE m.state='processed' AND m.processed_at IS NULL
+	\\  AND r.op='acknowledge_message' AND r.actor=m.recipient
+	\\  AND m.id=CASE WHEN json_valid(r.result) THEN json_extract(r.result,'$.id') END
+
+# Enforce the cutoff even between sweeps. Empty bodies are invalid on send.
+expired = "state='processed' AND processed_at<=unixepoch('now','-30 days')"
+
+visible_body = "CASE WHEN ${expired} THEN '' ELSE body END AS body"
+
+# Claim expiry is computed on read.
 effective_state =
 	\\    CASE WHEN m.state='claimed' AND until_at<=unixepoch() THEN
 	\\        CASE WHEN attempts>=5 THEN 'review' ELSE 'pending' END
@@ -93,7 +126,7 @@ inbox_sql =
 	\\ORDER BY rowid LIMIT :cap
 
 thread_sql =
-	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,body,created,
+	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,${visible_body},created,
 	\\${effective_state}
 	\\FROM messages m WHERE thread=:thread AND (recipient=:owner OR sender=:owner)
 	\\ORDER BY rowid LIMIT 50
@@ -126,7 +159,7 @@ claim_sql =
 	\\RETURNING id
 
 complete_sql =
-	\\UPDATE messages SET state='processed',lease=NULL,until_at=NULL
+	\\UPDATE messages SET state='processed',processed_at=unixepoch(),lease=NULL,until_at=NULL
 	\\WHERE id=:id AND recipient=:owner AND state='claimed' AND lease=:lease AND until_at>unixepoch()
 	\\RETURNING thread
 

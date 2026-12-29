@@ -26,7 +26,22 @@ The signed-in console shows active `inbox.message_created` subscriptions for the
 
 [Railway Serverless](https://docs.railway.com/deployments/serverless) can suspend an idle service. An inbound MCP request wakes it and the volume persists. Allow for a cold start and retry timed-out calls with their original keys. The in-process runner cannot execute delayed retries while asleep. Keep the service awake during latency-sensitive testing. For routine-based coordination, keep scheduled inbox checks on both clients.
 
-The linked web platform uses WebPKI roots, verifies all resolved addresses and limits each callback to eight seconds. Callbacks require public DNS names and HTTPS port 443. The relay accepts no event filter arguments. It rounds requested TTLs down to seconds with a minimum of one second. Rook Jobs manages retries. Inspect `delivery_attempts` and `rook_jobs` privately for failures. Receipt results can contain lease tokens. Monitor volume usage, pending age, failed jobs, expiry and 5xx rates. The prototype has no automatic message retention.
+The linked web platform uses WebPKI roots, verifies all resolved addresses and limits each callback to eight seconds. Callbacks require public DNS names and HTTPS port 443. The relay accepts no event filter arguments. It rounds requested TTLs down to seconds with a minimum of one second. Rook Jobs manages retries. Inspect `delivery_attempts` and `rook_jobs` privately for failures. Receipt results can contain lease tokens. Monitor volume usage, pending age, failed jobs, expiry and 5xx rates.
+
+## Message retention
+
+Take a snapshot before upgrading. Migration 7 derives completion times from replies and acknowledgement receipts. When neither is available it starts a fresh 30-day window at upgrade. **The first startup clears already-expired bodies before serving traffic.** Rolling back the binary cannot recover cleared text.
+
+The existing Rook runner sweeps every 15 minutes. Sleep pauses database cleanup. Startup catches up, and reads enforce the deadline independently. No Railway cron service is needed. Keep the service awake if timely cleanup is required. To check the backlog without reading content, run this query on an authorized SQLite connection.
+
+```sql
+SELECT count(*) AS overdue
+FROM messages
+WHERE state='processed' AND redacted_at IS NULL
+  AND processed_at <= unixepoch('now','-30 days');
+```
+
+If overdue rows persist across multiple awake intervals, inspect `rook_jobs` for stage `retention`. Review [what remains stored](security.md#message-retention) when setting backup lifetimes.
 
 ## Upgrade and recovery
 
