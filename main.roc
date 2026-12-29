@@ -1,14 +1,14 @@
 app [Context, program] {
-	auth: "https://github.com/dangdennis/rook/releases/download/rook-auth-0.3.1/Cg4C7a6vZjcCfyG78qPC8BRto1YNk7um5Hb2cDytF47J.tar.zst",
-	authdb: "https://github.com/dangdennis/rook/releases/download/rook-auth-sqlite-0.3.1/4oYVLHFwMeHKDTtzwf2hkMbQ2FZMj5GGH2qVoLkKDBJH.tar.zst",
-	jobs: "https://github.com/dangdennis/rook/releases/download/rook-jobs-0.3.1/68waNpUeVap3Qx5rKsqxkHd5aCECDbZyf3twryshWgr.tar.zst",
-	mcp: "https://github.com/dangdennis/rook/releases/download/rook-mcp-0.3.1/2w8wBmiAktVs2hFyZKE6BcMASHMShbVQQwLt6yy1AX5C.tar.zst",
-	pf: platform "https://github.com/dangdennis/rook/releases/download/rook-web-0.1-f469251/7rhu4DkuMb9V6ToFvQfHM9cpXhQQuXz9EKGkdC8qZGKo.tar.zst",
+	auth: "https://github.com/dangdennis/rook/releases/download/rook-auth-0.3.1/FyEyv8pY5Xzao4minMNEAr5mTMQiPZcfqa3hQio6aLKa.tar.zst",
+	authdb: "https://github.com/dangdennis/rook/releases/download/rook-auth-sqlite-0.3.1/3JicYminEWQbgX1g5NDgHcnRZQKeNjtrrB8QJLikWRKx.tar.zst",
+	jobs: "https://github.com/dangdennis/rook/releases/download/rook-jobs-0.3.1/5tWEjwSGapq9H94o5vR79yX2616mPv6t1UMswVyxMb1R.tar.zst",
+	mcp: "https://github.com/dangdennis/rook/releases/download/rook-mcp-0.3.1/2zbhaohrfznmmLikbrZCprzt6qfEgvz926nykxB2FtTh.tar.zst",
+	pf: platform "https://github.com/dangdennis/rook/releases/download/rook-web-0.1-6969628/8ebn7wDj6rXGL2K5JKSVKrzzy1h5VNMAj94YECNjKfHu.tar.zst",
 	roc: "nightly-2026-12-26-fe36e5c",
 	rook: "https://github.com/dangdennis/rook/releases/download/rook-0.3.0/9fKELTHaLBRqZQWRidEmswTueNToFs6r4sJnC4yapwc.tar.zst",
-	serve: "https://github.com/dangdennis/rook/releases/download/rook-server-0.3.1/Dzm4dRq8dUGLcjbSBk6G9z5oDACNLJiEcYEhxcuU67kY.tar.zst",
-	sql: "https://github.com/dangdennis/rook/releases/download/rook-sql-0.3.1/G6xAcsmPRiELA1qxURNQQhuiNnxK9gHt94McG8sZxBqf.tar.zst",
-	webhook: "https://github.com/dangdennis/rook/releases/download/rook-webhook-0.3.1/HCx62jrSR1zgexLSW3RmNTsPtDLAiHch2wyov9MrpeUP.tar.zst",
+	serve: "https://github.com/dangdennis/rook/releases/download/rook-server-0.3.1/52gRiD87Rq9W2D3gZb8kX9XQqiA1ug4X1fxvPF52V7tC.tar.zst",
+	sql: "https://github.com/dangdennis/rook/releases/download/rook-sql-0.3.1/4Q2UMW9bGmnptoDt4k4RoW7nkCcn7dswfWvb9miYngMw.tar.zst",
+	webhook: "https://github.com/dangdennis/rook/releases/download/rook-webhook-0.3.1/GjEwAiQ1uCcMhAfx3Q4oQcXcpjYuizkrtSBYA4gQpcyF.tar.zst",
 }
 
 import pf.Env
@@ -48,12 +48,7 @@ program = Serve.program({
 		users = [{ name: "dot", password: Password.new(dot) }, { name: "duet", password: Password.new(duet) }]
 		file = if (local) (Env.var_str!("RELAY_DB") ?? "relay.sqlite3") else "/data/relay.sqlite3"
 		encryption_key = Env.var_str!("WEBHOOK_ENCRYPTION_KEY") ? |_| Fail("missing callback encryption key")
-		worker_path = if local {
-			Env.var_str!("ROOK_WEBHOOK_BIN") ? |_| Fail("missing ROOK_WEBHOOK_BIN")
-		} else {
-			"/usr/local/bin/rook-webhook"
-		}
-		callback = Webhook.new({ worker_path, encryption_key }) ? |_| Fail("invalid callback key or worker path")
+		callback = Webhook.new({ encryption_key: encryption_key }) ? |_| Fail("invalid callback encryption key")
 		Web.init!({ file, origin, keys, users, local, callback })
 	},
 })

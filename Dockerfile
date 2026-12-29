@@ -6,7 +6,7 @@ RUN curl -fsSL --retry 3 https://github.com/jdx/mise/releases/download/v2026.12.
 WORKDIR /src
 ENV XDG_CACHE_HOME=/cache
 COPY mise.toml ./
-RUN mise trust && mise install && install -m 755 "$(mise which rook-webhook)" /usr/local/bin/rook-webhook
+RUN mise trust && mise install
 COPY main.roc ./
 RUN mise run setup && mkdir licenses && cd /cache/roc/packages && cp --parents */*LICENSE* /src/licenses/
 COPY *.roc ./
@@ -14,8 +14,6 @@ COPY tests/ tests/
 RUN mise run check
 
 FROM debian:bookworm-slim
-COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=builder /usr/local/bin/rook-webhook /usr/local/bin/rook-webhook
 WORKDIR /app
 COPY --from=builder /src/build/relay ./
 COPY --from=builder /src/licenses/ ./licenses/

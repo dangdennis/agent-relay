@@ -4,11 +4,6 @@ url = "https://github.com/roc-lang/nightlies/releases/download/nightly-2026-12-2
 checksum = "sha256:0ce394d15a629320b77a0445e246f66fff082b0ca9caa828afd799abdd27cc1d"
 strip_components = 1
 
-[tools."http:rook-webhook"]
-version = "0.3.1"
-url = "https://github.com/dangdennis/rook/releases/download/rook-webhook-0.3.1/rook-webhook-linux-x64.tar.gz"
-checksum = "sha256:d211b1940acdb7a35ab31577092ec72f01fe8cd0e0ce8d4f8b6775a9b9585883"
-
 [tasks.setup]
 description = "Resolve the packages in main.roc"
 run = "roc deps main.roc"
@@ -24,11 +19,11 @@ run = "mkdir -p build && roc build --opt=dev --output=build/relay main.roc"
 [tasks.check]
 description = "Run the same checks as the Docker builder"
 run = [
-    "roc fmt --check ./*.roc",
+    "roc fmt --check ./*.roc tests/*.roc",
     "roc check main.roc",
     "roc test main.roc",
     { task = "build" },
-    'ROOK_WEBHOOK_BIN="$(command -v rook-webhook)" /usr/bin/python3 -I tests/smoke.py',
+    "/usr/bin/python3 -I tests/smoke.py",
 ]
 
 [tasks.credentials]
@@ -54,4 +49,4 @@ depends = ["credentials"]
 env._.file = "build/local/credentials.json"
 env.RELAY_LOCAL = "1"
 env.RELAY_DB = "build/local/relay.sqlite3"
-run = 'umask 077 && export ROOK_WEBHOOK_BIN="$(command -v rook-webhook)" && exec roc run --opt=dev main.roc'
+run = "umask 077 && exec roc run --opt=dev main.roc"

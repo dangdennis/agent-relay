@@ -19,9 +19,9 @@ The local service listens on loopback. Hosted assistants need a [public HTTPS de
 
 ## How dependencies work
 
-- **mise** installs the checksum-pinned Roc nightly and native Rook webhook worker. Run `mise exec -- roc version` to check it. With mise activated in your shell you can use `roc` directly.
+- **mise** installs the checksum-pinned Roc nightly. Run `mise exec -- roc version` to check it. With mise activated in your shell you can use `roc` directly.
 - **Roc** resolves all Rook libraries and the web platform from the package URLs in [main.roc](../main.roc), including transitive logging and HTTP dependencies. `roc deps main.roc` shows the complete graph. Roc caches packages by content hash.
-- **Setup** runs `roc deps main.roc`. There is no generated library tree to maintain. Keep the worker and `rook-webhook` package versions together.
+- **Setup** runs `roc deps main.roc`. There is no generated library tree to maintain. All libraries must name the same web platform.
 - **Optional CLI** — `mise run rook` uses `roc install rook` for the [Rook developer tools](https://github.com/dangdennis/rook/tree/v0.3.0/tools). Try `mise exec -- roc run rook help`. Building or serving the relay needs only the packages above.
 
 This nightly's downloader can fail on networks requiring an HTTPS proxy. If needed, download the exact `HASH.tar.zst` from the failing URL with a proxy-aware client, then run `roc unbundle HASH.tar.zst` in `${XDG_CACHE_HOME:-$HOME/.cache}/roc/packages`. Keep the published filename so Roc verifies its hash. Repeat for missing transitive packages and re-run setup.
@@ -41,7 +41,7 @@ git diff --check
 | Type-check | `mise exec -- roc check main.roc` |
 | Test pure logic | `mise exec -- roc test main.roc` |
 | Build the relay | `mise run build` |
-| Exercise the built binary and native rejection checks | `mise exec -- sh -c 'ROOK_WEBHOOK_BIN="$(command -v rook-webhook)" /usr/bin/python3 -I tests/smoke.py'` |
+| Exercise the built binary and signed delivery | `mise exec -- /usr/bin/python3 -I tests/smoke.py` |
 | Test upgrades | Save the old executable as `build/previous`, then run `RELAY_PREVIOUS_BIN=build/previous mise run check` |
 | Build the release image | `docker build -t agent-relay .` |
 
@@ -49,9 +49,9 @@ Keep `--opt=dev` until the optimized backend passes the login round trip. The pi
 
 ## Webhook transport
 
-[Rook Webhook](https://github.com/dangdennis/rook/tree/rook-webhook-0.3.1/libraries/rook-webhook) uses a short-lived native process to verify a signed challenge, encrypt the destination and send signed events. Local development sets `ROOK_WEBHOOK_BIN` from mise. Production uses a fixed path in the image. Preserve the encryption key across restarts. Message bodies remain readable in SQLite.
+[Rook Webhook](https://github.com/dangdennis/rook/tree/rook-webhook-0.3.1/libraries/rook-webhook) runs inside the relay. Roc signs challenges and event payloads, manages key rotation and classifies responses. The linked Rook platform handles encryption and public HTTPS. Preserve the encryption key across restarts. Message bodies remain readable in SQLite.
 
-Python runs only in tests. The smoke suite checks the native binary rejects unsafe destinations without logging credentials. For successful subscriptions and delivery races it substitutes an offline worker and inspects the event payload. Upstream tests cover cryptography, DNS policy, rotation and challenges. [Consumer validation](platform-validation.md) requires real clients.
+Python runs only in tests. The smoke suite first checks the production binary rejects unsafe destinations. It then builds a second test binary with `roc build --replace-dep` using a temporary copy of the platform. Only [PublicHttps.roc](../tests/PublicHttps.roc) changes. It routes synthetic callbacks to a loopback listener that independently verifies signatures and checks rotation and delivery races. Neither the production executable nor the installed package cache changes. [Consumer validation](platform-validation.md) requires real clients.
 
 ## Where changes belong
 

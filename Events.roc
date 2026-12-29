@@ -19,10 +19,10 @@ Events :: [].{
 	handle! : Sqlite.Db, Str, Webhook, Mcp.EventRequest => Res
 	handle! = |db, grant, callback, call| {
 		match subscription!(db, grant, callback, call) {
-			Ok(value) => Mcp.event_result(call, value)
-			Err(Invalid) => Mcp.event_error(call, -32602, "Invalid event parameters", "invalid_params")
-			Err(Callback) => Mcp.event_error(call, -32015, "Callback verification failed", "challenge_failed")
-			Err(Storage) => Mcp.event_error(call, -32603, "Cannot store subscription", "unavailable")
+			Ok(value) => call.respond(value)
+			Err(Invalid) => call.reject({ code: -32602, message: "Invalid event parameters", reason: "invalid_params" })
+			Err(Callback) => call.reject({ code: -32015, message: "Callback verification failed", reason: "challenge_failed" })
+			Err(Storage) => call.reject({ code: -32603, message: "Cannot store subscription", reason: "unavailable" })
 		}
 	}
 
@@ -62,19 +62,21 @@ Events :: [].{
 			("eventId", String(event)),
 			("data", Object([("message_id", String(message))])),
 		])
-		status = match Destination.from_storage(sealed) {
-			Err(_) => "invalid_destination"
-			Ok(destination) => callback.deliver!({ subscription_id: sid, event_id: event, destination, payload }).map_ok(|code| code.to_str()) ?? "transport"
+		delivery : Try(Webhook.Delivery, Webhook.Error)
+		delivery = match Destination.from_storage(sealed) {
+			Err(_) => Err(InvalidCredentials)
+			Ok(destination) => callback.deliver!({ subscription_id: sid, event_id: event, destination, payload })
 		}
+		{ status, next } = outcome(delivery)
 		writes : List(Jobs.Write)
 		writes = [Exec(|tx| tx.execute!({ query: "INSERT INTO delivery_attempts(event,sid,status) VALUES(:event,:sid,:status)", params: { event, sid, status } }))]
-		if status == "410" {
+		if delivery == Ok(Gone) {
 			# A renewal reuses the ID but always seals a new callback. A delayed
 			# response must only retire the version that received this event.
 			retire = Exec(|tx| tx.execute!({ query: "DELETE FROM subscriptions WHERE sid=:sid AND sealed=:sealed", params: { sid, sealed } }))
-			return { next: Fail("gone"), writes: writes.append(retire) }
+			return { next, writes: writes.append(retire) }
 		}
-		{ next: classify(status), writes }
+		{ next, writes }
 	}
 }
 
@@ -92,18 +94,25 @@ delivery_sql =
 	\\WHERE s.sid=:sid AND m.id=:message AND m.state='pending'
 	\\  AND min(c.expires,s.expires)>unixepoch()
 
-classify : Str -> Jobs.Next
-classify = |status| match status {
-	_ if status.starts_with("2") => Complete
-	_ if status.starts_with("5") or ["transport", "429", "408"].contains(status) => Retry("temporary failure")
-	_ => Fail("callback rejected")
+outcome : Try(Webhook.Delivery, Webhook.Error) -> { status : Str, next : Jobs.Next }
+outcome = |delivery| match delivery {
+	Ok(Accepted(code)) => { status: code.to_str(), next: Complete }
+	Ok(Gone) => { status: "410", next: Fail("gone") }
+	Ok(Retryable(code)) => { status: code.to_str(), next: Retry("temporary failure") }
+	Ok(Rejected(code)) => { status: code.to_str(), next: Fail("callback rejected") }
+	Err(Timeout) => { status: "timeout", next: Retry("callback timeout") }
+	Err(Transport) | Err(Unavailable) => { status: "transport", next: Retry("temporary failure") }
+	Err(InvalidCredentials) => { status: "invalid_credentials", next: Fail("cannot open destination") }
+	Err(InvalidDestination) => { status: "invalid_destination", next: Fail("blocked destination") }
+	Err(ResponseTooLarge) => { status: "response_too_large", next: Fail("oversized response") }
+	Err(InvalidRequest) | Err(ChallengeFailed) => { status: "invalid_request", next: Fail("invalid request") }
 }
 
-expect classify("204") == Complete
-expect classify("429") == Retry("temporary failure")
-expect classify("503") == Retry("temporary failure")
-expect classify("transport") == Retry("temporary failure")
-expect classify("302") == Fail("callback rejected")
+expect outcome(Ok(Accepted(204))).next == Complete
+expect outcome(Ok(Retryable(429))).next == Retry("temporary failure")
+expect outcome(Err(Timeout)).next == Retry("callback timeout")
+expect outcome(Err(InvalidCredentials)).next == Fail("cannot open destination")
+expect outcome(Ok(Rejected(302))).next == Fail("callback rejected")
 
 string : JsonValue, Str -> Str
 string = |obj, name| (obj.get(name) ?? Null).as_str() ?? ""
@@ -149,11 +158,13 @@ subscription! = |db, grant, callback, call| {
 	}
 	current : [Some(Str), None]
 	current = SQLite.query("SELECT sealed FROM subscriptions WHERE sid=:sid AND grant_id=:grant AND expires>unixepoch()").optional!(conn, { sid, grant }) ? |_| Storage
-	previous = match current {
-		Some(value) => Some(Destination.from_storage(value) ? |_| Storage)
-		None => None
+	destination = match current {
+		None => callback.register!({ subscription_id: sid, url, signing_secret: secret }) ? |_| Callback
+		Some(value) => {
+			existing = Destination.from_storage(value) ? |_| Storage
+			callback.renew!({ subscription_id: sid, destination: existing, signing_secret: secret }) ? |_| Callback
+		}
 	}
-	destination = callback.verify_and_seal!({ subscription_id: sid, previous, url, signing_secret: secret }) ? |_| Callback
 	sealed = destination.to_storage()
 	refresh : Str
 	refresh = SQLite.query(renew_sql).one!(conn, { sid, grant, sealed, seconds }) ? |_| Storage

@@ -1,6 +1,6 @@
 # Railway deployment and recovery
 
-Use one Linux x86-64 service with one replica. Railway terminates HTTPS. The container runs the Roc service and its Rook Jobs worker. It needs no external database or model API key.
+Use one Linux x86-64 service with one replica. Railway terminates HTTPS. The relay runs Rook Jobs and signed webhook delivery in the same executable. It needs no external database or model API key.
 
 ## First deployment
 
@@ -26,11 +26,11 @@ The signed-in console shows active `inbox.message_created` subscriptions for the
 
 [Railway Serverless](https://docs.railway.com/deployments/serverless) can suspend an idle service. An inbound MCP request wakes it and the volume persists. Allow for a cold start and retry timed-out calls with their original keys. The in-process runner cannot execute delayed retries while asleep. Keep the service awake during latency-sensitive testing. For routine-based coordination, keep scheduled inbox checks on both clients.
 
-Rook invokes the native `/usr/local/bin/rook-webhook` worker with an eight-second timeout, isolated environment and the OS trust store. Callbacks require HTTPS port 443. The relay accepts no event filter arguments. It rounds requested TTLs down to seconds with a minimum of one second. Rook Jobs manages retries. Inspect `delivery_attempts` and `rook_jobs` privately for failures. Receipt results can contain lease tokens. Monitor volume usage, pending age, failed jobs, expiry and 5xx rates. The prototype has no automatic message retention.
+The linked web platform uses WebPKI roots, verifies all resolved addresses and limits each callback to eight seconds. Callbacks require public DNS names and HTTPS port 443. The relay accepts no event filter arguments. It rounds requested TTLs down to seconds with a minimum of one second. Rook Jobs manages retries. Inspect `delivery_attempts` and `rook_jobs` privately for failures. Receipt results can contain lease tokens. Monitor volume usage, pending age, failed jobs, expiry and 5xx rates. The prototype has no automatic message retention.
 
 ## Upgrade and recovery
 
-The Docker builder runs `mise run check`. The runtime image includes the relay, native worker, licenses, startup script and system CA certificates. Python stays in the builder. Migrations run at startup with the volume mounted. Expect a short interruption on replacement. Keep the previous image and a pre-migration snapshot. Roll back only to a schema-compatible image.
+The Docker builder runs `mise run check`. The runtime image includes the relay executable, licenses and startup script. Python stays in the builder. Migrations run at startup with the volume mounted. Expect a short interruption on replacement. Keep the previous image and a pre-migration snapshot. Roll back only to a schema-compatible image.
 
 Restore a snapshot into an isolated service with outbound network access blocked before starting it. Never copy the live database file alone. Run SQLite `PRAGMA integrity_check`, verify migrations, pending IDs and receipt counts, then test a synthetic exchange. Reconcile external writes since the snapshot before restoring delivery.
 

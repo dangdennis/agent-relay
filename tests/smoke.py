@@ -2,11 +2,13 @@
 
 import base64
 import hashlib
+import hmac
 import html
 import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -15,7 +17,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 with socket.socket() as sock:
@@ -24,7 +28,6 @@ with socket.socket() as sock:
 base = f"http://127.0.0.1:{port}"
 env = dict(
     RELAY_LOCAL="1",
-    ROOK_WEBHOOK_BIN=str(Path("tests/receiver.py").resolve()),
     ROOK_PORT=str(port),
     DOT_PASSWORD=secrets.token_hex(20),
     DUET_PASSWORD=secrets.token_hex(20),
@@ -202,9 +205,15 @@ def subscribe(duet):
     )
     sub = dict(name=event, arguments={}, delivery=delivery, ttlMs=600000)
     assert "error" in rpc(duet, "events/subscribe", dict(sub, arguments={"owner": "dot"}))
+    wrong = dict(sub, delivery=dict(delivery, url="https://events.example/reject"))
+    assert rpc(duet, "events/subscribe", wrong)["error"]["code"] == -32015
+    assert "Active inbox subscriptions · 0" in console("duet")
     subscription = rpc(duet, "events/subscribe", sub)
     assert "result" in subscription, subscription
     sid = subscription["result"]["id"]
+    delivery["secret"] = "whsec_" + base64.b64encode(bytes([1]) * 32).decode()
+    assert sid == rpc(duet, "events/subscribe", sub)["result"]["id"]
+    # Repeating a renewal must preserve both signatures during rotation.
     assert sid == rpc(duet, "events/subscribe", sub)["result"]["id"]
     return sub, sid
 
@@ -394,30 +403,96 @@ def check_revocation(cid, creds, sub):
         assert db.execute("pragma integrity_check").fetchone() == ("ok",)
 
 
-def check_native_worker():
-    # Exercise the installed executable without sending traffic to a receiver.
-    for url in ["http://unsafe.example", "https://127.0.0.1", "https://user@unsafe.example"]:
-        verify = dict(url=url, secret="whsec_" + base64.b64encode(bytes(32)).decode())
-        result = subprocess.run(
-            [os.environ["ROOK_WEBHOOK_BIN"]],
-            env=dict(
-                CALLBACK_INPUT=json.dumps(dict(sid="test", verify=verify)),
-                WEBHOOK_ENCRYPTION_KEY=env["WEBHOOK_ENCRYPTION_KEY"],
-            ),
-            timeout=8,
-            capture_output=True,
-        )
-        assert result.returncode == 1 and not result.stdout and not result.stderr
+class Receiver(BaseHTTPRequestHandler):
+    """Only the test build routes callbacks to this loopback listener."""
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        obj = json.loads(data)
+        event = self.headers["webhook-id"]
+        stamp = self.headers["webhook-timestamp"]
+        sid = self.headers["X-MCP-Subscription-Id"]
+        assert len(sid) == 64 and abs(time.time() - int(stamp)) < 60
+
+        def signature(key):
+            digest = hmac.digest(key, f"{event}.{stamp}.".encode() + data, "sha256")
+            return "v1," + base64.b64encode(digest).decode()
+
+        signed = self.headers["webhook-signature"]
+        old, new = signature(bytes(32)), signature(bytes([1]) * 32)
+        if obj.get("type") == "verification":
+            assert signed in (old, new)
+            self.send_response(200)
+            self.end_headers()
+            answer = "wrong" if self.path == "/reject" else obj["challenge"]
+            self.wfile.write(json.dumps({"challenge": answer}).encode())
+            return
+
+        assert obj["name"] == "inbox.message_created" and obj["timestamp"].endswith("Z")
+        assert set(obj) == {"name", "eventId", "timestamp", "data"}
+        assert set(obj["data"]) == {"message_id"}
+        assert event == obj["eventId"] == f'evt_{obj["data"]["message_id"]}_{sid}'
+        if self.path == "/gone":
+            assert signed == new
+            work = Path(env["RELAY_DB"]).parent
+            (work / "inflight").touch()
+            for _ in range(100):
+                if not (work / "hold").exists():
+                    break
+                time.sleep(0.05)
+            self.send_response(410)
+        else:
+            assert self.path == "/test" and signed == f"{new} {old}"
+            self.send_response(204)
+        self.end_headers()
 
 
-def run():
-    check_native_worker()
+def build_fixture(work):
+    # Leave the cache and production binary intact. Replace just the network
+    # effect. Signing, encryption, storage and job execution all run unchanged.
+    url = re.search(r'pf: platform "([^"]+)"', Path("main.roc").read_text())[1]
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    platform = cache / "roc/packages" / Path(url).name.removesuffix(".tar.zst")
+    fixture = work / "platform"
+    shutil.copytree(platform, fixture)
+    shutil.copy("tests/PublicHttps.roc", fixture)
+    binary = work / "smoke"
+    subprocess.run(
+        ["roc", "build", "--opt=dev", "--replace-dep", url, fixture / "main.roc",
+         f"--output={binary}", "main.roc"],
+        check=True,
+    )
+    return binary
+
+
+def check_unsafe_destinations(duet):
+    for url in ["https://127.0.0.1", "https://user@unsafe.example", "https://localhost/test"]:
+        delivery = dict(mode="webhook", url=url, secret="whsec_" + base64.b64encode(bytes(32)).decode())
+        sub = dict(name="inbox.message_created", arguments={}, delivery=delivery)
+        assert rpc(duet, "events/subscribe", sub)["error"]["code"] == -32015
+    assert "Active inbox subscriptions · 0" in console("duet")
+
+
+def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
-    with running(os.environ.get("RELAY_PREVIOUS_BIN", binary), crash=True):
+    previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
+    before = dict(recipient="duet", key="upgrade", body="Before restart")
+    with running(previous, crash=True):
         cid, creds, dot, duet = check_access()
+        sent = call(dot, "send_message", **before)
+    with running(binary):
+        assert sent and sent == call(dot, "send_message", **before)
+        claim = call(duet, "claim_message", id=sent["id"], key="upgrade-claim")
+        assert call(duet, "acknowledge_message", **claim, key="upgrade-ack")["processed"]
+        assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
+        check_unsafe_destinations(duet)
+    with running(fixture, crash=True):
         sub, sid = subscribe(duet)
         send, msg = check_delivery(dot, sid)
-    with running(binary):
+    with running(fixture):
         assert msg == call(dot, "send_message", **send)
         write = authorize("dot", ("mail:write",))[1]["access_token"]
         init = rpc(write, "initialize", {"protocolVersion": "2025-11-25"})
@@ -433,16 +508,16 @@ def run():
         check_logout()
         check_revocation(cid, creds, sub)
     print(
-        "PASS OAuth, scopes, event payloads, restart, replay, leases, replies, review, budgets and revocation"
+        "PASS OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
     )
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as d:
-        # The upgrade fixture also supports the previous helper path.
-        for name in ("webhook", "scripts"):
-            folder = Path(d) / name
-            folder.mkdir()
-            (folder / "callback.py").symlink_to(Path("tests/receiver.py").resolve())
+    with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
         env["RELAY_DB"] = d + "/relay.sqlite3"
-        run()
+        env["TEST_RECEIVER_PORT"] = str(server.server_port)
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            run(build_fixture(Path(d)))
+        finally:
+            server.shutdown()
