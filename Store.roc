@@ -20,12 +20,13 @@ Store :: [].{
 	retention_schema : List(Str)
 	retention_schema = [
 		"ALTER TABLE messages ADD COLUMN processed_at INTEGER",
+		"ALTER TABLE messages ADD COLUMN retention_fallback_at INTEGER",
 		"ALTER TABLE messages ADD COLUMN redacted_at INTEGER",
 		backfill_replies,
 		backfill_acks,
-		# Without completion evidence, give the message a full window from upgrade.
-		"UPDATE messages SET processed_at=unixepoch() WHERE state='processed' AND processed_at IS NULL",
-		"CREATE INDEX retention_due ON messages(processed_at) WHERE state='processed' AND redacted_at IS NULL",
+		# Preserve an unknown completion time while granting a full window from upgrade.
+		"UPDATE messages SET retention_fallback_at=unixepoch() WHERE state='processed' AND processed_at IS NULL",
+		"CREATE INDEX retention_due ON messages(coalesce(processed_at,retention_fallback_at)) WHERE state='processed' AND redacted_at IS NULL",
 	]
 
 	# Leave the envelope, claim count and all receipts intact for audit and replay.
@@ -101,15 +102,21 @@ Store :: [].{
 backfill_replies =
 	\\UPDATE messages AS m SET processed_at=child.created
 	\\FROM messages AS child WHERE m.state='processed' AND m.id=child.parent
+	\\  AND child.thread=m.thread AND child.sender=m.recipient AND child.created>=m.created
 
+# The original Roc receipt encodes True as a string. Accept JSON true as well.
 backfill_acks =
 	\\UPDATE messages AS m SET processed_at=r.created FROM receipts AS r
 	\\WHERE m.state='processed' AND m.processed_at IS NULL
-	\\  AND r.op='acknowledge_message' AND r.actor=m.recipient
-	\\  AND m.id=CASE WHEN json_valid(r.result) THEN json_extract(r.result,'$.id') END
+	\\  AND r.op='acknowledge_message' AND r.actor=m.recipient AND r.created>=m.created
+	\\  AND m.id=CASE
+	\\    WHEN NOT json_valid(r.result) THEN NULL
+	\\    WHEN json_extract(r.result,'$.processed')='True' OR json_type(r.result,'$.processed')='true'
+	\\      THEN json_extract(r.result,'$.id')
+	\\  END
 
 # Enforce the cutoff even between sweeps. Empty bodies are invalid on send.
-expired = "state='processed' AND processed_at<=unixepoch('now','-30 days')"
+expired = "state='processed' AND coalesce(processed_at,retention_fallback_at)<=unixepoch('now','-30 days')"
 
 visible_body = "CASE WHEN ${expired} THEN '' ELSE body END AS body"
 

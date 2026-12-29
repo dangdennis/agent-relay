@@ -512,9 +512,22 @@ def age_exchange(root, child):
     with sqlite3.connect(env["RELAY_DB"]) as db:
         # On v6 the child and the terminal receipt are the completion clocks.
         then = db.execute("SELECT unixepoch('now','-31 days')").fetchone()[0]
-        db.execute("UPDATE messages SET created=?", (then,))
+        db.execute("UPDATE messages SET created=?", (then - 86400,))
+        db.execute("UPDATE messages SET created=? WHERE id=?", (then, child["id"]))
         db.execute("UPDATE receipts SET created=? WHERE key='done'", (then + 60,))
-        if db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0] >= 7:
+        legacy = db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0] < 7
+        if legacy:
+            db.execute(
+                "INSERT INTO messages(id,thread,sender,recipient,body,state,created) "
+                "VALUES('legacy','legacy','dot','duet','Unknown completion','processed',?)",
+                (then - 86400,),
+            )
+            db.execute(
+                "INSERT INTO receipts(actor,op,key,fingerprint,result,created) "
+                "VALUES('duet','acknowledge_message','invalid','test',?,?)",
+                (json.dumps(dict(id="legacy", processed=False)), then),
+            )
+        else:
             db.execute("UPDATE messages SET processed_at=? WHERE id=?", (then, root["id"]))
             db.execute("UPDATE messages SET processed_at=? WHERE id=?", (then + 60, child["id"]))
         db.execute(
@@ -522,7 +535,7 @@ def age_exchange(root, child):
             (f"evt_{root['id']}_test",),
         )
         receipts = db.execute("SELECT * FROM receipts ORDER BY rowid").fetchall()
-        return then, receipts
+        return then, receipts, legacy
 
 
 def check_retention(previous, binary):
@@ -540,15 +553,18 @@ def check_retention(previous, binary):
         late = call(dot, "send_message", recipient="duet", key="late", body="Long wait")
         assert ack["processed"] and late
 
-    then, receipts = age_exchange(root, child)
+    then, receipts, legacy = age_exchange(root, child)
     with running(binary), sqlite3.connect(env["RELAY_DB"]) as db:
-        rows = db.execute(
-            "SELECT id,parent,body,processed_at,redacted_at,attempts FROM messages ORDER BY rowid"
-        ).fetchall()
-        assert rows[0][:4] == (root["id"], None, "", then)
-        assert rows[1][:4] == (child["id"], root["id"], "", then + 60)
-        assert all(row[4] and row[5] == 1 for row in rows[:2])
-        assert rows[2][2:5] == ("Long wait", None, None)
+        assert db.execute(
+            "SELECT id,parent,body,processed_at,redacted_at IS NOT NULL,attempts "
+            "FROM messages WHERE thread=? ORDER BY rowid", (root["thread"],)
+        ).fetchall() == [
+            (root["id"], None, "", then, 1, 1),
+            (child["id"], root["id"], "", then + 60, 1, 1),
+        ]
+        assert db.execute(
+            "SELECT body,processed_at,redacted_at FROM messages WHERE id=?", (late["id"],)
+        ).fetchone() == ("Long wait", None, None)
         assert call(dot, "send_message", **send) == root
         assert call(duet, "claim_message", id=root["id"], key="claim") == claim
         assert call(duet, "reply_message", **reply) == child
@@ -565,6 +581,11 @@ def check_retention(previous, binary):
         assert "Synthetic request" not in page and "Synthetic answer" not in page
 
         check_live_retention(db, dot, duet, late)
+        if legacy:
+            assert db.execute(
+                "SELECT body,processed_at,retention_fallback_at>=unixepoch()-60,redacted_at "
+                "FROM messages WHERE id='legacy'"
+            ).fetchone() == ("Unknown completion", None, 1, None)
 
 
 def check_live_retention(db, dot, duet, late):
@@ -575,9 +596,9 @@ def check_live_retention(db, dot, duet, late):
         "SELECT processed_at>=unixepoch()-60 FROM messages WHERE id=?", (late["id"],)
     ).fetchone() == (1,)
     assert "Long wait" in console("duet")
-    # Distinct previous sweep time catches a second write in the same second.
-    db.execute("UPDATE messages SET redacted_at=unixepoch()-600 WHERE redacted_at IS NOT NULL")
-    prior = db.execute("SELECT id,redacted_at FROM messages WHERE body='' ORDER BY id").fetchall()
+    # Give the previous sweep a distinct timestamp even on fast test runs.
+    earlier = db.execute("SELECT unixepoch()-600").fetchone()[0]
+    db.execute("UPDATE messages SET redacted_at=? WHERE redacted_at IS NOT NULL", (earlier,))
     db.executemany(
         "INSERT INTO messages(id,thread,sender,recipient,body,state,created) "
         "VALUES(?1,?1,'dot','duet','Still needed',?1,unixepoch('now','-60 days'))",
@@ -594,21 +615,22 @@ def check_live_retention(db, dot, duet, late):
     db.execute("DELETE FROM rook_jobs WHERE stage='retention'")
     db.commit()
     assert call(dot, "send_message", recipient="duet", key="wake", body="Still needed")
+    completed = "SELECT 1 FROM rook_jobs WHERE stage='retention' AND state='complete'"
     for _ in range(60):
-        if db.execute("SELECT 1 FROM rook_jobs WHERE stage='retention' AND state='complete'").fetchone():
+        if db.execute(completed).fetchone():
             break
         time.sleep(0.1)
     else:
         raise AssertionError("retention worker did not clear the expired body")
     assert db.execute(
-        "SELECT body,redacted_at IS NOT NULL FROM messages WHERE state='processed'"
-    ).fetchall() == [("", 1)] * 3
+        "SELECT body,redacted_at> ? FROM messages WHERE id=?", (earlier, late["id"])
+    ).fetchone() == ("", 1)
     assert db.execute(
         "SELECT body,redacted_at FROM messages WHERE state!='processed'"
     ).fetchall() == [("Still needed", None)] * 4
     assert db.execute(
-        "SELECT id,redacted_at FROM messages WHERE body='' AND id!=? ORDER BY id", (late["id"],)
-    ).fetchall() == prior
+        "SELECT count(*) FROM messages WHERE body='' AND redacted_at=?", (earlier,)
+    ).fetchone() == (2,)
 
 
 def run(fixture):

@@ -30,7 +30,7 @@ The linked web platform uses WebPKI roots, verifies all resolved addresses and l
 
 ## Message retention
 
-Take a snapshot before upgrading. Migration 7 derives completion times from replies and acknowledgement receipts. When neither is available it starts a fresh 30-day window at upgrade. **The first startup clears already-expired bodies before serving traffic.** Rolling back the binary cannot recover cleared text.
+Take a snapshot before upgrading. Migration 7 derives completion times from replies and acknowledgement receipts. If neither provides reliable evidence, the completion time stays unknown and the 30-day window starts at upgrade. **The first startup clears already-expired bodies before serving traffic.** Rolling back the binary cannot recover cleared text.
 
 The existing Rook runner sweeps every 15 minutes. Sleep pauses database cleanup. Startup catches up, and reads enforce the deadline independently. No Railway cron service is needed. Keep the service awake if timely cleanup is required. To check the backlog without reading content, run this query on an authorized SQLite connection.
 
@@ -38,7 +38,7 @@ The existing Rook runner sweeps every 15 minutes. Sleep pauses database cleanup.
 SELECT count(*) AS overdue
 FROM messages
 WHERE state='processed' AND redacted_at IS NULL
-  AND processed_at <= unixepoch('now','-30 days');
+  AND coalesce(processed_at, retention_fallback_at) <= unixepoch('now','-30 days');
 ```
 
 If overdue rows persist across multiple awake intervals, inspect `rook_jobs` for stage `retention`. Review [what remains stored](security.md#message-retention) when setting backup lifetimes.
