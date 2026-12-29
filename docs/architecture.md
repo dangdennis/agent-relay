@@ -9,7 +9,7 @@ One Roc process serves HTTPS via Railway's TLS edge. It owns a file-backed SQLit
 | Records | Rules |
 |---|---|
 | Agents, grants, permissions | Single owner, revocable grant per mailbox, directed allow-list. Deny self-send. |
-| Threads and messages | Stable IDs, immutable author and text, recipient, parent and creation time. Replies stay between the same participants. |
+| Threads and messages | Stable IDs, author, recipient, parent and creation time. Text expires 30 days after processing. Replies stay between the same participants. |
 | Receipts | Pending → claimed → processed or rejected. Expired ten-minute lease → pending. Five abandoned claims → review. Record first retrieval separately from completion. |
 | Tasks and task events | Offered → accepted → in progress → completed or failed. Assignee may reject an offer, block and resume. Delegator can cancel nonterminal work. Compare the expected version on each write. |
 | Subscriptions, jobs and attempts | Verified subscriptions receive queued → sending → accepted or retry → failed. Acceptance is independent of message processing. |

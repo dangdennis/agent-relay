@@ -112,7 +112,7 @@ message_item = |row| Html.li(
 	[
 		Html.span([], [Html.text(row.state)]),
 		Html.strong([], [Html.text("${row.sender} → ${row.recipient}")]),
-		Html.p([], [Html.text(row.body)]),
+		Html.p([], [Html.text(if (row.body.is_empty()) "Body removed after 30 days" else row.body)]),
 		Html.small([], [Html.text("${row.at} · ${claim_count(row.attempts)} · ${webhook_status(row.delivery)}")]),
 	],
 )

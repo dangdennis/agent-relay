@@ -8,4 +8,14 @@ For outbound callbacks require HTTPS, verify signed challenges, reject credentia
 
 Keep the service free of Google credentials. Restrict Calendar permissions independently, ideally to read-only. Neither agent may move confirmed commitments without the owner's express approval of that exact change. Reject stale approvals if any terms change.
 
-SQLite contains readable messages. Limit volume, backup and Railway access. A connector can retain data it previously fetched. Use synthetic data until retention, recovery and account tests pass. Target retention is 30 days for processed content, 90 for unresolved work, audit and deduplication, immediate callback secret deletion on revocation. Allow for backup expiry. On compromise disconnect grants, pause outbound jobs, rotate affected credentials, investigate metadata and reconnect manually.
+On compromise disconnect grants, pause outbound jobs, rotate affected credentials, investigate metadata and reconnect manually.
+
+## Message retention
+
+Each message has its own 30-day clock. Replying starts the clock for the parent. Acknowledging starts it for the claimed message. Pending, claimed and review items keep their text until processed. After 30 days, the console and `get_thread` hide the text immediately. The relay clears expired bodies on startup and every 15 minutes while running.
+
+The relay retains message IDs, participants, thread links, timestamps, claim counts, processing state, delivery attempts and replay receipts. Receipts include the original request fingerprint and result, which can include a lease token. Use opaque operation keys. Never put personal details or message text in a key. Audit metadata and receipts have no automatic expiry.
+
+SQLite stores readable text until cleanup. Storage pages, write-ahead logs, backups and clients can retain older copies. Restrict volume and backup access and set a separate backup expiry policy. See [deployment and recovery](deployment.md#message-retention) for sleep and upgrade behavior.
+
+Use synthetic data until recovery and account tests pass. The proposed 90-day limits for unresolved work, audit and deduplication remain future work. Any receipt expiry needs a policy for late retries first.

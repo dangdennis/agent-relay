@@ -508,9 +508,137 @@ def check_unsafe_destinations(duet):
     assert "Active inbox subscriptions · 0" in console("duet")
 
 
+def age_exchange(root, child):
+    with sqlite3.connect(env["RELAY_DB"]) as db:
+        # On v6 the child and the terminal receipt are the completion clocks.
+        then = db.execute("SELECT unixepoch('now','-31 days')").fetchone()[0]
+        db.execute("UPDATE messages SET created=?", (then - 86400,))
+        db.execute("UPDATE messages SET created=? WHERE id=?", (then, child["id"]))
+        db.execute("UPDATE receipts SET created=? WHERE key='done'", (then + 60,))
+        legacy = db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0] < 7
+        if legacy:
+            db.execute(
+                "INSERT INTO messages(id,thread,sender,recipient,body,state,created) "
+                "VALUES('legacy','legacy','dot','duet','Unknown completion','processed',?)",
+                (then - 86400,),
+            )
+            db.execute(
+                "INSERT INTO receipts(actor,op,key,fingerprint,result,created) "
+                "VALUES('duet','acknowledge_message','invalid','test',?,?)",
+                (json.dumps(dict(id="legacy", processed=False)), then),
+            )
+        else:
+            db.execute("UPDATE messages SET processed_at=? WHERE id=?", (then, root["id"]))
+            db.execute("UPDATE messages SET processed_at=? WHERE id=?", (then + 60, child["id"]))
+        db.execute(
+            "INSERT INTO delivery_attempts(event,sid,status) VALUES(?,'test','204')",
+            (f"evt_{root['id']}_test",),
+        )
+        receipts = db.execute("SELECT * FROM receipts ORDER BY rowid").fetchall()
+        return then, receipts, legacy
+
+
+def check_retention(previous, binary):
+    """Age an exchange across an upgrade, then exercise the live runner."""
+    send = dict(recipient="duet", key="send", body="Synthetic request")
+    with running(previous, crash=True):
+        dot = authorize("dot")[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        root = call(dot, "send_message", **send)
+        claim = call(duet, "claim_message", id=root["id"], key="claim")
+        reply = dict(**claim, key="reply", body="Synthetic answer")
+        child = call(duet, "reply_message", **reply)
+        answer = call(dot, "claim_message", id=child["id"], key="answer")
+        ack = call(dot, "acknowledge_message", **answer, key="done")
+        late = call(dot, "send_message", recipient="duet", key="late", body="Long wait")
+        assert ack["processed"] and late
+
+    then, receipts, legacy = age_exchange(root, child)
+    with running(binary), sqlite3.connect(env["RELAY_DB"]) as db:
+        assert db.execute(
+            "SELECT id,parent,body,processed_at,redacted_at IS NOT NULL,attempts "
+            "FROM messages WHERE thread=? ORDER BY rowid", (root["thread"],)
+        ).fetchall() == [
+            (root["id"], None, "", then, 1, 1),
+            (child["id"], root["id"], "", then + 60, 1, 1),
+        ]
+        assert db.execute(
+            "SELECT body,processed_at,redacted_at FROM messages WHERE id=?", (late["id"],)
+        ).fetchone() == ("Long wait", None, None)
+        assert call(dot, "send_message", **send) == root
+        assert call(duet, "claim_message", id=root["id"], key="claim") == claim
+        assert call(duet, "reply_message", **reply) == child
+        assert call(dot, "acknowledge_message", **answer, key="done") == ack
+        assert call(dot, "send_message", **dict(send, body="changed")) is None
+        assert call(duet, "reply_message", **dict(reply, body="changed")) is None
+        assert db.execute("SELECT * FROM receipts ORDER BY rowid").fetchall() == receipts
+        thread = call(duet, "get_thread", thread=root["thread"])["messages"]
+        assert [(m["id"], m["state"], m["body"]) for m in thread] == [
+            (root["id"], "processed", ""), (child["id"], "processed", "")
+        ]
+        page = console("dot")
+        assert "Last webhook status 204" in page and "Body removed after 30 days" in page
+        assert "Synthetic request" not in page and "Synthetic answer" not in page
+
+        check_live_retention(db, dot, duet, late)
+        if legacy:
+            assert db.execute(
+                "SELECT body,processed_at,retention_fallback_at>=unixepoch()-60,redacted_at "
+                "FROM messages WHERE id='legacy'"
+            ).fetchone() == ("Unknown completion", None, 1, None)
+
+
+def check_live_retention(db, dot, duet, late):
+    # A long wait before completion must not shorten the retention window.
+    claim = call(duet, "claim_message", id=late["id"], key="late-claim")
+    assert call(duet, "acknowledge_message", **claim, key="late-ack")["processed"]
+    assert db.execute(
+        "SELECT processed_at>=unixepoch()-60 FROM messages WHERE id=?", (late["id"],)
+    ).fetchone() == (1,)
+    assert "Long wait" in console("duet")
+    # Give the previous sweep a distinct timestamp even on fast test runs.
+    earlier = db.execute("SELECT unixepoch()-600").fetchone()[0]
+    db.execute("UPDATE messages SET redacted_at=? WHERE redacted_at IS NOT NULL", (earlier,))
+    db.executemany(
+        "INSERT INTO messages(id,thread,sender,recipient,body,state,created) "
+        "VALUES(?1,?1,'dot','duet','Still needed',?1,unixepoch('now','-60 days'))",
+        [("pending",), ("claimed",), ("review",)],
+    )
+    db.execute(
+        "UPDATE messages SET processed_at=unixepoch('now','-30 days') WHERE id=?", (late["id"],)
+    )
+    db.commit()
+    assert call(dot, "get_thread", thread=late["thread"])["messages"][0]["body"] == ""
+    assert "Long wait" not in console("duet")
+
+    # Reopen the current schedule slot and wake the real worker without a 15-minute wait.
+    db.execute("DELETE FROM rook_jobs WHERE stage='retention'")
+    db.commit()
+    assert call(dot, "send_message", recipient="duet", key="wake", body="Still needed")
+    completed = "SELECT 1 FROM rook_jobs WHERE stage='retention' AND state='complete'"
+    for _ in range(60):
+        if db.execute(completed).fetchone():
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("retention worker did not clear the expired body")
+    assert db.execute(
+        "SELECT body,redacted_at> ? FROM messages WHERE id=?", (earlier, late["id"])
+    ).fetchone() == ("", 1)
+    assert db.execute(
+        "SELECT body,redacted_at FROM messages WHERE state!='processed'"
+    ).fetchall() == [("Still needed", None)] * 4
+    assert db.execute(
+        "SELECT count(*) FROM messages WHERE body='' AND redacted_at=?", (earlier,)
+    ).fetchone() == (2,)
+
+
 def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
     previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
+    env["RELAY_DB"] = str(fixture.parent / "retention.sqlite3")
+    check_retention(previous, binary)
+    env["RELAY_DB"] = str(fixture.parent / "relay.sqlite3")
     before = dict(recipient="duet", key="upgrade", body="Before restart")
     with running(previous, crash=True):
         cid, creds, dot, duet = check_access()
@@ -540,13 +668,12 @@ def run(fixture):
         check_logout()
         check_revocation(cid, creds, sub)
     print(
-        "PASS OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
+        "PASS retention, OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
     )
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
-        env["RELAY_DB"] = d + "/relay.sqlite3"
         env["TEST_RECEIVER_PORT"] = str(server.server_port)
         Thread(target=server.serve_forever, daemon=True).start()
         try:
