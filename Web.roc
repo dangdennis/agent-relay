@@ -1,7 +1,6 @@
 # Adapted from Rook v0.3.0 examples/agents/Web.roc, UPL-1.0.
 import pf.Sqlite
 import rook.App
-import rook.Attr
 import rook.Body
 import rook.Csp
 import rook.Csrf
@@ -176,7 +175,7 @@ page : Req, Web.Context, { title : Str, status : Status }, (Html -> List(Html)) 
 page = |req, ctx, { title, status }, body| {
 	session = ctx.site.session()
 	(token, kept) = Csrf.token(req, Session.load(req, session), ctx.csrf) ? |_| Unavailable
-	document = Html.page({ title, head: [Html.link([Attr.rel("stylesheet"), Attr.href("/relay.css")])], body: [Html.main([], [Html.header([], [Html.text("Agent Relay")]), Html.h1([], [Html.text(title)])].concat(body(Csrf.hidden_input(token))))] })
+	document = Views.document(title, body(Csrf.hidden_input(token)))
 	Session.save(Html.document_response(document).with_status(status).no_store(), kept, session).map_err(|_| Unavailable)
 }
 
@@ -218,31 +217,12 @@ consent_page! : Req, Web.Context, Logins.Login, Str => Answer
 consent_page! = |req, ctx, login, problem| match OAuth.consent!(ctx.agents, req) {
 	Err(Unavailable) => Err(Unavailable)
 	Err(Refused(reason)) => page(req, ctx, { title: "This agent cannot connect", status: 400 }, |_| [Html.p([], [Html.text(reason)])])
-	Ok(consent) => {
-		place = if (consent.is_local()) "a program on this computer" else consent.host()
-		page(
-			req,
-			ctx,
-			{ title: "Connect ${consent.client_name()}?", status: if (problem.is_empty()) 200 else 422 },
-			|csrf| [
-				Html.p([], [Html.text("You are signed in as ${login.owner()}. Access goes to ${place}. Anyone can choose an agent's name, so continue only if you started this.")]),
-				Html.when(!problem.is_empty(), Html.p([Attr.role("alert")], [Html.text(problem)])),
-				Html.form(
-					[Attr.method("post")],
-					[csrf]
-						.concat(
-							consent.scopes().map(
-								|{ scope, description }| Html.label([], [Html.input([Attr.type_("checkbox"), Attr.name("scope"), Attr.value(scope.to_str()), Attr.checked]), Html.text(" ${description}")]),
-							),
-						)
-						.concat([
-							Html.button([Attr.name("answer"), Attr.value("approve")], [Html.text("Connect")]),
-							Html.button([Attr.name("answer"), Attr.value("deny")], [Html.text("Cancel")]),
-						]),
-				),
-			],
-		)
-	}
+	Ok(consent) => page(
+		req,
+		ctx,
+		{ title: "Connect ${consent.client_name()}?", status: if (problem.is_empty()) 200 else 422 },
+		|csrf| Views.approval(csrf, login.owner(), consent, problem),
+	)
 }
 
 answer! : Req, Web.Context, Logins.Login => Answer

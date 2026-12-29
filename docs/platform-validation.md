@@ -18,4 +18,6 @@
 
 ## Automated evidence
 
-A native Linux build against Rook 0.3.0 passed tests/smoke.py with two synthetic OAuth clients. The test uses real HTTP, an on-disk database, process death and restart, concurrent claims, scope restrictions, duplicate sends and replies, lease expiry, review, conversation limits, subscription expiry, refresh and revocation. An isolated receiver substitutes for the final network hop and checks the challenge, signed event and payload. tests/test_callback.py checks invalid destinations, mixed public/private DNS, challenge rejection and key rotation. No real consumer run is represented by these checks.
+A native Linux build against Rook 0.3.0 passed tests/smoke.py with two synthetic OAuth clients. The test uses real HTTP, an on-disk database, process death and restart, concurrent claims, scope restrictions, duplicate sends and replies, lease expiry, review, conversation limits, subscription expiry, refresh and revocation. It also simulates a decision sent from the coach to the planner and checks that replaying the acknowledgement leaves exactly one message in the thread.
+
+An isolated receiver substitutes for the final network hop and checks the challenge, signed event and payload. It delays a 410 response until the subscription has been renewed, then checks that only a 410 for the current subscription can remove it. tests/test_callback.py checks invalid destinations, mixed public/private DNS, challenge rejection and key rotation. No real consumer run is represented by these checks.

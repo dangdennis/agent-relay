@@ -91,6 +91,10 @@ def authorize(user, scopes=("mail:read", "mail:write")):
         )
     )
     consent, current = http(target, cookie=cookie)
+    assert f"You are signed in as {user}." in consent
+    assert "Access goes to agent.example." in consent
+    assert all(f'value="{scope}"' in consent for scope in scopes)
+    assert 'value="deny"' in consent
     response, _ = http(
         target,
         dict(answer="approve", scope=scopes, _csrf=csrf(consent)),
@@ -312,6 +316,24 @@ def check_exchange(dot, duet, msg):
     assert call(duet, "list_inbox")["messages"] == []
 
 
+def check_settled_decision(dot, duet):
+    # The coach learns the owner's decision first. The planner only needs to acknowledge.
+    decision = dict(recipient="dot", key="decision", body="Workout after lunch. Meeting unchanged.")
+    message = call(duet, "send_message", **decision)
+    assert message == call(duet, "send_message", **decision)
+    inbox = call(dot, "list_inbox")["messages"]
+    assert len(inbox) == 1 and inbox[0]["body"] == decision["body"]
+    claim = call(dot, "claim_message", id=message["id"], key="decision-claim")
+    ack = call(dot, "acknowledge_message", **claim, key="settled")
+    assert ack["processed"] and ack == call(dot, "acknowledge_message", **claim, key="settled")
+    assert call(dot, "reply_message", **claim, key="late-reply", body="Already handled") is None
+    thread = call(duet, "get_thread", thread=message["thread"])["messages"]
+    assert len(thread) == 1 and thread[0]["state"] == "processed"
+    for token in (dot, duet):
+        assert call(token, "list_inbox")["messages"] == []
+    assert "1 claim · No webhook receipt" in console("dot")
+
+
 def check_logout():
     home, cookie = http("/", cookie=sessions["duet"])
     assert "Synthetic conflict" in home and "Last webhook status 204" in home
@@ -381,6 +403,7 @@ def run():
         assert msg == call(dot, "send_message", **send)
         check_subscriptions(duet, sub, sid)
         check_exchange(dot, duet, msg)
+        check_settled_decision(dot, duet)
         check_review(dot, duet)
         check_budget(dot, duet)
         check_gone(dot, duet, sub)

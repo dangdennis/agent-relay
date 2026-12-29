@@ -45,7 +45,7 @@ Set `RELAY_TEST_LOG=1` for synthetic server logs. A missing `cryptography` impor
 | --- | --- |
 | [main.roc](../main.roc) | Environment, origins, startup credentials and port |
 | [Web.roc](../Web.roc) | App assembly, migrations, OAuth, sessions, CSRF, HTTP routes and job runner |
-| [Views.roc](../Views.roc) | Escaped login and mailbox HTML, subscription status and CSS |
+| [Views.roc](../Views.roc) | Page layout, login, OAuth consent, mailbox status and CSS |
 | [Mailbox.roc](../Mailbox.roc) | MCP discovery, scope filtering, required arguments and conversion to typed mutations |
 | [Store.roc](../Store.roc) | Participant reads, leases, atomic writes, budgets and replay receipts |
 | [Events.roc](../Events.roc) | Subscription verification, expiry, enqueue, callback results and retry policy |

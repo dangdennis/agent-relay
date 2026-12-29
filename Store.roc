@@ -25,9 +25,9 @@ Store :: [].{
 	history_sql =
 		\\SELECT datetime(m.created,'unixepoch') AS at, m.sender,m.recipient,m.body,m.attempts,
 		\\${effective_state},
-		\\    coalesce((SELECT 'Last webhook status ' || status FROM delivery_attempts
+		\\    coalesce((SELECT status FROM delivery_attempts
 		\\        WHERE event = 'evt_' || m.id || '_' || sid ORDER BY rowid DESC LIMIT 1),
-		\\        'No webhook receipt') AS delivery
+		\\        '') AS delivery
 		\\FROM messages m WHERE m.sender=:owner OR m.recipient=:owner ORDER BY m.rowid DESC LIMIT :cap
 
 	inbox! : Sqlite.Db, Str => Try(List(Message), Sqlite.QueryError)

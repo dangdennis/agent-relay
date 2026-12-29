@@ -6,6 +6,42 @@ import Store
 import Events
 
 Views :: [].{
+	document : Str, List(Html) -> Html.Document
+	document = |title, content| {
+		heading = [
+			Html.header([], [Html.text("Agent Relay")]),
+			Html.h1([], [Html.text(title)]),
+		]
+		Html.page({
+			title,
+			head: [Html.link([Attr.rel("stylesheet"), Attr.href("/relay.css")])],
+			body: [Html.main([], heading.concat(content))],
+		})
+	}
+
+	approval : Html, Str, OAuth.Consent, Str -> List(Html)
+	approval = |csrf, owner, consent, problem| {
+		place = if (consent.is_local()) "a program on this computer" else consent.host()
+		choices = consent.scopes().map(
+			|{ scope, description }| Html.label(
+				[],
+				[
+					Html.input([Attr.type_("checkbox"), Attr.name("scope"), Attr.value(scope.to_str()), Attr.checked]),
+					Html.text(" ${description}"),
+				],
+			),
+		)
+		actions = [
+			Html.button([Attr.name("answer"), Attr.value("approve")], [Html.text("Connect")]),
+			Html.button([Attr.name("answer"), Attr.value("deny")], [Html.text("Cancel")]),
+		]
+		[
+			Html.p([], [Html.text("You are signed in as ${owner}. Access goes to ${place}. Anyone can choose an agent's name, so continue only if you started this.")]),
+			Html.when(!problem.is_empty(), Html.p([Attr.role("alert")], [Html.text(problem)])),
+			Html.form([Attr.method("post")], [csrf].concat(choices).concat(actions)),
+		]
+	}
+
 	login : Html, Str -> List(Html)
 	login = |csrf, problem| [
 		Html.p([], [Html.text("Use the mailbox credentials from your deployment. Only sign in to a connector you set up yourself.")]),
@@ -27,42 +63,11 @@ Views :: [].{
 		Html.h2([], [Html.text("Recent messages")]),
 		Html.small([], [Html.text("Latest 50 messages · Times in UTC")]),
 		Html.when(rows.is_empty(), Html.p([], [Html.text("No messages yet. Connect both agents and send a test request.")])),
-		Html.ul(
-			[],
-			rows.map(
-				|row| Html.li(
-					[],
-					[
-						Html.span([], [Html.text(row.state)]),
-						Html.strong([], [Html.text("${row.sender} → ${row.recipient}")]),
-						Html.p([], [Html.text(row.body)]),
-						Html.small([], [Html.text("${row.at} · ${row.attempts.to_str()} claims · ${row.delivery}")]),
-					],
-				),
-			),
-		),
+		Html.ul([], rows.map(message_item)),
 		Html.form([Attr.class("quiet"), Attr.method("post"), Attr.action("/logout")], [csrf, Html.button([], [Html.text("Sign out")])]),
 		Html.h2([], [Html.text("Connected agents")]),
 		Html.when(connections.is_empty(), Html.p([], [Html.text("No active OAuth connections for this mailbox.")])),
-		Html.ul(
-			[],
-			connections.map(
-				|connection| Html.li(
-					[],
-					[
-						Html.form(
-							[Attr.method("post"), Attr.action("/agents/disconnect")],
-							[
-								csrf,
-								Html.input([Attr.type_("hidden"), Attr.name("id"), Attr.value(connection.id)]),
-								Html.text("${connection.client}: ${connection.scope} "),
-								Html.button([], [Html.text("Disconnect")]),
-							],
-						),
-					],
-				),
-			),
-		),
+		Html.ul([], connections.map(|connection| connection_item(csrf, connection))),
 	]
 
 	styles : Str
@@ -100,3 +105,45 @@ subscription_status = |subscriptions| match subscriptions.first() {
 	Ok(first) => "Active inbox subscriptions · ${subscriptions.len().to_str()} · Next expiry ${first.expires} UTC"
 	Err(_) => "Active inbox subscriptions · 0 · Check the inbox by polling"
 }
+
+message_item : Store.History -> Html
+message_item = |row| Html.li(
+	[],
+	[
+		Html.span([], [Html.text(row.state)]),
+		Html.strong([], [Html.text("${row.sender} → ${row.recipient}")]),
+		Html.p([], [Html.text(row.body)]),
+		Html.small([], [Html.text("${row.at} · ${claim_count(row.attempts)} · ${webhook_status(row.delivery)}")]),
+	],
+)
+
+claim_count : I64 -> Str
+claim_count = |count| if (count == 1) "1 claim" else "${count.to_str()} claims"
+
+webhook_status : Str -> Str
+webhook_status = |status| match status {
+	"" => "No webhook receipt"
+	"transport" => "Webhook transport error"
+	_ => "Last webhook status ${status}"
+}
+
+connection_item : Html, OAuth.Connection -> Html
+connection_item = |csrf, connection| Html.li(
+	[],
+	[
+		Html.form(
+			[Attr.method("post"), Attr.action("/agents/disconnect")],
+			[
+				csrf,
+				Html.input([Attr.type_("hidden"), Attr.name("id"), Attr.value(connection.id)]),
+				Html.text("${connection.client} · ${connection.scope} "),
+				Html.button([], [Html.text("Disconnect")]),
+			],
+		),
+	],
+)
+
+expect claim_count(1) == "1 claim"
+expect claim_count(0) == "0 claims"
+expect webhook_status("") == "No webhook receipt"
+expect webhook_status("204") == "Last webhook status 204"
