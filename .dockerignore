@@ -3,8 +3,6 @@
 !*.roc
 !LICENSE
 !mise.toml
-!patches/
-!webhook/
 !deploy/
 !tests/
 **/__pycache__

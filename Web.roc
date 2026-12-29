@@ -33,6 +33,7 @@ import Views
 import Events
 import jobs.Runner
 import jobs.Jobs
+import webhook.Webhook
 
 Web :: [].{
 
@@ -43,15 +44,13 @@ Web :: [].{
 		accounts : List(Auth),
 		agents : OAuth,
 		runner : Runner,
+		callback : Webhook,
 	}
 
-	## Derived from the approved connection.
-	Reader : { db : Sqlite.Db, owner : Str, grant : Str }
-
-	Settings : { local : Bool, file : Str, origin : Origin, keys : KeyRing, users : List({ name : Str, password : Password }) }
+	Settings : { callback : Webhook, local : Bool, file : Str, origin : Origin, keys : KeyRing, users : List({ name : Str, password : Password }) }
 
 	init! : Settings => Try(Context, [Exit(I64), Fail(Str)])
-	init! = |{ file, origin, keys, users, local }| {
+	init! = |{ file, origin, keys, users, local, callback }| {
 		db = SQLite.open!(file, Wal) ? |_| Fail("cannot open ${file}")
 		Migrate.apply!(
 			db,
@@ -90,22 +89,22 @@ Web :: [].{
 		}) ? |_| Fail("agents need an HTTPS origin")
 		csrf = { ..Csrf.config(site.session()), exempt: OAuth.csrf_exempt.append("/mcp") }
 		runner = Runner.start!({ ..Runner.defaults, every: Duration.seconds(15) }) ? |_| Fail("job runner start failed")
-		Ok({ db, site, csrf, accounts: $accounts, agents, runner })
+		Ok({ db, site, csrf, accounts: $accounts, agents, runner, callback })
 	}
 
 	routes = Route.registry(
 		Layer.public(pages)
 			.concat(Layer.public(OAuth.routes(|ctx| ctx.agents)))
 
-			.concat(OAuth.require(|ctx| ctx.agents, |ctx, access| Ok({ scopes: access.scopes(), reader: { db: ctx.db, owner: access.owner(), grant: access.id() } })).routes([agent_endpoint])),
+			.concat(OAuth.require(|ctx| ctx.agents, |ctx, access| Ok({ scopes: access.scopes(), callback: ctx.callback, db: ctx.db, owner: access.owner(), grant: access.id() })).routes([agent_endpoint])),
 	)
 
 	web = App.bind(routes)
 		|> App.with_layer(Layer.when(Deployment.layer(|ctx| ctx.site, On("/health")).then(Csrf.middleware(|ctx| ctx.csrf)), |req| req.path() != Runner.path))
 }
 
-agent_endpoint : Route.Action({ scopes : List(Scope), reader : Web.Reader }, Res, Route.Errors([]))
-agent_endpoint = Route.post("/mcp").handle(|i| Ok(Mailbox.serve!(i.context.reader.db, i.context.reader.owner, i.context.reader.grant, i.context.scopes, i.request)))
+agent_endpoint : Route.Action(Mailbox.Access, Res, Route.Errors([]))
+agent_endpoint = Route.post("/mcp").handle(|i| Ok(Mailbox.serve!(i.context, i.request)))
 
 login! : Web.Context, Req => Try(Logins.Login, [NotLoggedIn, Unavailable])
 login! = |ctx, req| {
@@ -132,7 +131,7 @@ pages = [
 			Ok(Res.redirect("/login"))
 		},
 	),
-	Runner.action(|ctx, job| Events.step!(ctx.db, job)),
+	Runner.action(|ctx, job| Events.step!(ctx.db, ctx.callback, job)),
 	Route.get("/health").handle(
 		|i| {
 			count : I64

@@ -2,11 +2,13 @@
 
 import base64
 import hashlib
+import hmac
 import html
 import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -15,7 +17,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Event, Thread
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 with socket.socket() as sock:
@@ -201,9 +205,17 @@ def subscribe(duet):
     )
     sub = dict(name=event, arguments={}, delivery=delivery, ttlMs=600000)
     assert "error" in rpc(duet, "events/subscribe", dict(sub, arguments={"owner": "dot"}))
+    wrong = dict(sub, delivery=dict(delivery, url="https://events.example/reject"))
+    assert rpc(duet, "events/subscribe", wrong)["error"]["code"] == -32015
+    assert "Active inbox subscriptions · 0" in console("duet")
+    with sqlite3.connect(env["RELAY_DB"]) as db:
+        assert db.execute("SELECT count(*) FROM subscriptions").fetchone() == (0,)
     subscription = rpc(duet, "events/subscribe", sub)
     assert "result" in subscription, subscription
     sid = subscription["result"]["id"]
+    delivery["secret"] = "whsec_" + base64.b64encode(bytes([1]) * 32).decode()
+    assert sid == rpc(duet, "events/subscribe", sub)["result"]["id"]
+    # Repeating a renewal must preserve both signatures during rotation.
     assert sid == rpc(duet, "events/subscribe", sub)["result"]["id"]
     return sub, sid
 
@@ -239,23 +251,25 @@ def wait_for_attempts(sid, expected):
         )
 
 
+@contextmanager
+def pause_callback(kind):
+    """Hold one HTTP response while the relay processes another request."""
+    started, resume = Event(), Event()
+    Receiver.pause = kind, started, resume
+    try:
+        yield started
+    finally:
+        Receiver.pause = None
+        resume.set()
+
+
 def check_gone(dot, duet, sub):
     target = dict(sub, delivery=dict(sub["delivery"], url="https://events.example/gone"))
     sid = rpc(duet, "events/subscribe", target)["result"]["id"]
-    work = Path(env["RELAY_DB"]).parent
-    hold = work / "hold"
-    hold.touch()
-    try:
+    with pause_callback("gone") as started:
         assert call(dot, "send_message", recipient="duet", key="before", body="Before renewal")
-        for _ in range(60):
-            if (work / "inflight").exists():
-                break
-            time.sleep(0.1)
-        else:
-            raise TimeoutError("callback never started")
+        assert started.wait(timeout=6), "callback never started"
         assert rpc(duet, "events/subscribe", target)["result"]["id"] == sid
-    finally:
-        hold.unlink()
     wait_for_attempts(sid, ["410"])
     assert "Active inbox subscriptions · 1" in console("duet")
 
@@ -279,8 +293,21 @@ def check_subscriptions(duet, sub, sid):
     assert "Active inbox subscriptions · 0" in console("duet")
     assert sid == rpc(duet, "events/subscribe", sub)["result"]["id"]
     remove = dict(sub, delivery={k: v for k, v in sub["delivery"].items() if k != "secret"})
-    for _ in range(2):
-        assert "result" in rpc(duet, "events/unsubscribe", remove)
+
+    def race(method, params, active):
+        with pause_callback("verification") as started:
+            pending = pool.submit(rpc, duet, "events/subscribe", sub)
+            assert started.wait(timeout=6), "verification never started"
+            assert f"Active inbox subscriptions · {active}" in console("duet")
+            assert "result" in rpc(duet, method, params)
+        assert pending.result()["error"]["code"] == -32603
+
+    with ThreadPoolExecutor(1) as pool:
+        race("events/subscribe", sub, active=1)  # A newer renewal wins.
+        race("events/unsubscribe", remove, active=1)  # Cancel a renewal.
+        race("events/unsubscribe", remove, active=0)  # Cancel a first registration.
+    assert "Active inbox subscriptions · 0" in console("duet")
+    assert "result" in rpc(duet, "events/unsubscribe", remove)
     assert "Active inbox subscriptions · 0" in console("duet")
 
 
@@ -376,7 +403,15 @@ def check_budget(dot, duet):
 
 
 def check_revocation(cid, creds, sub):
-    assert "result" in rpc(creds["access_token"], "events/subscribe", sub)
+    # A subscription may never promise delivery beyond the OAuth grant.
+    with sqlite3.connect(env["RELAY_DB"]) as db:
+        deadline = db.execute(
+            "UPDATE rook_oauth_connections SET expires=unixepoch()+120 WHERE client=? "
+            "RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch')",
+            (cid,),
+        ).fetchone()[0]
+    registered = rpc(creds["access_token"], "events/subscribe", sub)["result"]
+    assert registered["refreshBefore"] == deadline
     assert "Active inbox subscriptions · 1" in console("dot")
     renewed = json.loads(
         http(
@@ -393,14 +428,109 @@ def check_revocation(cid, creds, sub):
         assert db.execute("pragma integrity_check").fetchone() == ("ok",)
 
 
-def run():
+class Receiver(BaseHTTPRequestHandler):
+    """Only the test build routes callbacks to this loopback listener."""
+
+    pause = None
+
+    def wait_if_paused(self, kind):
+        pause = self.pause
+        if pause and pause[0] == kind:
+            Receiver.pause = None
+            _, started, resume = pause
+            started.set()
+            assert resume.wait(timeout=8), "test did not release the callback"
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        assert self.headers.get_all("Content-Type") == ["application/json"]
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        obj = json.loads(data)
+        event = self.headers["webhook-id"]
+        stamp = self.headers["webhook-timestamp"]
+        sid = self.headers["X-MCP-Subscription-Id"]
+        assert len(sid) == 64 and abs(time.time() - int(stamp)) < 60
+
+        def signature(key):
+            digest = hmac.digest(key, f"{event}.{stamp}.".encode() + data, "sha256")
+            return "v1," + base64.b64encode(digest).decode()
+
+        signed = self.headers["webhook-signature"]
+        old, new = signature(bytes(32)), signature(bytes([1]) * 32)
+        if obj.get("type") == "verification":
+            assert signed in (old, new)
+            self.wait_if_paused("verification")
+            self.send_response(200)
+            self.end_headers()
+            answer = "wrong" if self.path == "/reject" else obj["challenge"]
+            self.wfile.write(json.dumps({"challenge": answer}).encode())
+            return
+
+        assert obj["name"] == "inbox.message_created" and obj["timestamp"].endswith("Z")
+        assert set(obj) == {"name", "eventId", "timestamp", "data"}
+        assert set(obj["data"]) == {"message_id"}
+        assert event == obj["eventId"] == f'evt_{obj["data"]["message_id"]}_{sid}'
+        if self.path == "/gone":
+            assert signed == new
+            self.wait_if_paused("gone")
+            self.send_response(410)
+        else:
+            assert self.path == "/test" and signed == f"{new} {old}"
+            self.send_response(204)
+        self.end_headers()
+
+
+def build_fixture(work):
+    # Leave the cache and production binary intact. Replace just the network
+    # effect. Signing, encryption, storage and job execution all run unchanged.
+    url = re.search(r'pf: platform "([^"]+)"', Path("main.roc").read_text())[1]
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    platform = cache / "roc/packages" / Path(url).name.removesuffix(".tar.zst")
+    fixture = work / "platform"
+    shutil.copytree(platform, fixture)
+    shutil.copy("tests/PublicClient.roc", fixture)
+    binary = work / "smoke"
+    subprocess.run(
+        ["roc", "build", "--opt=dev", "--replace-dep", url, fixture / "main.roc",
+         f"--output={binary}", "main.roc"],
+        check=True,
+    )
+    return binary
+
+
+def check_unsafe_destinations(duet):
+    for url in ["https://127.0.0.1", "https://user@unsafe.example", "https://localhost/test"]:
+        delivery = dict(mode="webhook", url=url, secret="whsec_" + base64.b64encode(bytes(32)).decode())
+        sub = dict(name="inbox.message_created", arguments={}, delivery=delivery)
+        assert rpc(duet, "events/subscribe", sub)["error"]["code"] == -32015
+    assert "Active inbox subscriptions · 0" in console("duet")
+
+
+def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
-    with running(os.environ.get("RELAY_PREVIOUS_BIN", binary), crash=True):
+    previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
+    before = dict(recipient="duet", key="upgrade", body="Before restart")
+    with running(previous, crash=True):
         cid, creds, dot, duet = check_access()
+        sent = call(dot, "send_message", **before)
+    with running(binary):
+        assert sent and sent == call(dot, "send_message", **before)
+        claim = call(duet, "claim_message", id=sent["id"], key="upgrade-claim")
+        assert call(duet, "acknowledge_message", **claim, key="upgrade-ack")["processed"]
+        assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
+        check_unsafe_destinations(duet)
+    with running(fixture, crash=True):
         sub, sid = subscribe(duet)
         send, msg = check_delivery(dot, sid)
-    with running(binary):
+    with running(fixture):
         assert msg == call(dot, "send_message", **send)
+        write = authorize("dot", ("mail:write",))[1]["access_token"]
+        init = rpc(write, "initialize", {"protocolVersion": "2025-11-25"})
+        assert "events" not in init["result"]["capabilities"]
+        assert "error" in rpc(write, "events/list", {})
+        assert "error" in rpc(write, "events/subscribe", sub)
         check_subscriptions(duet, sub, sid)
         check_exchange(dot, duet, msg)
         check_settled_decision(dot, duet)
@@ -410,16 +540,16 @@ def run():
         check_logout()
         check_revocation(cid, creds, sub)
     print(
-        "PASS OAuth, scopes, signed events, restart, replay, leases, replies, review, budgets and revocation"
+        "PASS OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
     )
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as d:
-        # The upgrade fixture also supports the previous helper path.
-        for name in ("webhook", "scripts"):
-            folder = Path(d) / name
-            folder.mkdir()
-            (folder / "callback.py").symlink_to(Path("tests/receiver.py").resolve())
+    with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
         env["RELAY_DB"] = d + "/relay.sqlite3"
-        run()
+        env["TEST_RECEIVER_PORT"] = str(server.server_port)
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            run(build_fixture(Path(d)))
+        finally:
+            server.shutdown()

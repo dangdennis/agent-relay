@@ -6,7 +6,7 @@ This is a public, single-owner MCP relay for two mailbox identities. Preserve th
 
 - Read [the developer guide](docs/development.md) for commands and file ownership. Check [HANDOFF.md](HANDOFF.md) and [PLAN.md](PLAN.md) for the current milestone.
 - Stay within the two-agent validation phase until [consumer acceptance](docs/platform-validation.md) passes or the owner changes scope. Keep mock, transport and unattended consumer results separate.
-- Use the pinned Roc and Rook releases in `mise.toml` and `main.roc`. Keep upstream changes in `patches/rook-mcp-events.patch`. Leave generated dependencies in `build/` untouched.
+- Use the pinned Roc and Rook releases in `mise.toml` and `main.roc`. Make transport and protocol changes in Rook. Pin the web platform and libraries by Roc URL. Keep runtime logic in Roc and native effects in the linked Rook platform. Keep Python confined to tests.
 
 ## Invariants
 

@@ -1,13 +1,14 @@
 app [Context, program] {
-	auth: "build/libraries/rook-auth/main.roc",
-	authdb: "build/libraries/rook-auth-sqlite/main.roc",
-	jobs: "build/libraries/rook-jobs/main.roc",
-	mcp: "build/libraries/rook-mcp/main.roc",
-	pf: platform "https://github.com/dangdennis/rook/releases/download/rook-web-0.1-f469251/7rhu4DkuMb9V6ToFvQfHM9cpXhQQuXz9EKGkdC8qZGKo.tar.zst",
+	auth: "https://github.com/dangdennis/rook/releases/download/rook-auth-0.3.1/HtvcGpqouB6QxWyQq9P7rSUz3NMf1GS8VVR1eFU2W2qn.tar.zst",
+	authdb: "https://github.com/dangdennis/rook/releases/download/rook-auth-sqlite-0.3.1/EjvFSNHCPzLerGCqVLfUAobSet6rwScKHVVccPuWRSJS.tar.zst",
+	jobs: "https://github.com/dangdennis/rook/releases/download/rook-jobs-0.3.1/A4nki7V2XnuaieWpY8rMgcGMVXYfnZurU3ZWLhDsuujh.tar.zst",
+	mcp: "https://github.com/dangdennis/rook/releases/download/rook-mcp-0.3.1/3L63i6FoUw12G7AmnQf16tMnZc7nQVLUY9jAsPBuV2T5.tar.zst",
+	pf: platform "https://github.com/dangdennis/rook/releases/download/rook-web-0.1-8f3ba9a/2QhQNqXrK8wxEEnxsGZ4aeu8xvYHjy7nh3hKm6K61z5P.tar.zst",
 	roc: "nightly-2026-12-26-fe36e5c",
 	rook: "https://github.com/dangdennis/rook/releases/download/rook-0.3.0/9fKELTHaLBRqZQWRidEmswTueNToFs6r4sJnC4yapwc.tar.zst",
-	serve: "build/libraries/rook-server/main.roc",
-	sql: "build/libraries/rook-sql/main.roc",
+	serve: "https://github.com/dangdennis/rook/releases/download/rook-server-0.3.1/3R6QvkuNacNNPJEAXzGU531zZJ6r9Zh6JRQAdajD3soL.tar.zst",
+	sql: "https://github.com/dangdennis/rook/releases/download/rook-sql-0.3.1/6sgo6zPSDK4D3YDPTY223pcnhsVJBkgXaseRThRhMvRW.tar.zst",
+	webhook: "https://github.com/dangdennis/rook/releases/download/rook-webhook-0.3.1/EEctmSGdguPFvnzi6UsvSNbqEtbTAgo2NsMpUfcd1Jhs.tar.zst",
 }
 
 import pf.Env
@@ -18,6 +19,7 @@ import serve.Serve
 import serve.Settings
 import serve.Starter
 import Web
+import webhook.Webhook
 
 Context : Serve.Running(Web.Context)
 
@@ -45,6 +47,8 @@ program = Serve.program({
 		}
 		users = [{ name: "dot", password: Password.new(dot) }, { name: "duet", password: Password.new(duet) }]
 		file = if (local) (Env.var_str!("RELAY_DB") ?? "relay.sqlite3") else "/data/relay.sqlite3"
-		Web.init!({ file, origin, keys, users, local })
+		encryption_key = Env.var_str!("WEBHOOK_ENCRYPTION_KEY") ? |_| Fail("missing callback encryption key")
+		callback = Webhook.new({ encryption_key: encryption_key }) ? |_| Fail("invalid callback encryption key")
+		Web.init!({ file, origin, keys, users, local, callback })
 	},
 })

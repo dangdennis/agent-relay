@@ -5,21 +5,8 @@ checksum = "sha256:0ce394d15a629320b77a0445e246f66fff082b0ca9caa828afd799abdd27c
 strip_components = 1
 
 [tasks.setup]
-shell = "bash -eo pipefail -c"
-description = "Prepare Rook's source-only libraries and resolve Roc packages"
-run = '''
-set -eu
-if [ ! -d build/rook/.git ]; then
-    git clone --depth 1 --branch v0.3.0 https://github.com/dangdennis/rook.git build/rook
-fi
-test "$(git -C build/rook rev-parse HEAD)" = d45a7b7d09e04d949dcba8a7bc9f9c1a828e2465
-git -C build/rook archive HEAD libraries/rook-{auth,auth-sqlite,jobs,mcp,server,sql} | tar -xC build
-# These libraries use relative imports in the monorepo. Share the app's published core.
-core=$(awk -F'"' '/rook: / {print $2}' main.roc)
-sed -i "s|rook: \".*/rook/main.roc\"|rook: \"$core\"|" build/libraries/rook-*/main.roc build/libraries/rook-jobs/plan/main.roc
-git apply --unidiff-zero patches/rook-mcp-events.patch
-roc deps main.roc
-'''
+description = "Resolve the packages in main.roc"
+run = "roc deps main.roc"
 
 [tasks.rook]
 description = "Install the optional Rook CLI for roc run rook"
@@ -27,16 +14,15 @@ run = "roc install rook https://github.com/dangdennis/rook/releases/download/v0.
 
 [tasks.build]
 description = "Build the Linux relay"
-run = "roc build --opt=dev --output=build/relay main.roc"
+run = "mkdir -p build && roc build --opt=dev --output=build/relay main.roc"
 
 [tasks.check]
 description = "Run the same checks as the Docker builder"
 run = [
-    "roc fmt --check ./*.roc",
+    "roc fmt --check ./*.roc tests/*.roc",
     "roc check main.roc",
     "roc test main.roc",
     { task = "build" },
-    "/usr/bin/python3 -I tests/test_callback.py",
     "/usr/bin/python3 -I tests/smoke.py",
 ]
 
