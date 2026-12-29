@@ -5,7 +5,7 @@ COPY scripts/ scripts/
 RUN scripts/setup
 COPY *.roc ./
 COPY tests/ tests/
-RUN build/roc/roc check main.roc && build/roc/roc test main.roc && build/roc/roc build --opt=dev --output=build/relay main.roc && python3 tests/test_callback.py && python3 tests/smoke.py
+RUN scripts/check
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3-cryptography && rm -rf /var/lib/apt/lists/*
