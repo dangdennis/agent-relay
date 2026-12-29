@@ -21,8 +21,20 @@ Mailbox :: [].{
 
 	Message : { id : Str, thread : Str, parent : Str, sender : Str, recipient : Str, body : Str, created : I64, state : Str }
 
-	history! : Sqlite.Db, Str => Try(List(Message), Sqlite.QueryError)
-	history! = |db, owner| SQLite.query("SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,body,created,state FROM messages WHERE sender=:owner OR recipient=:owner ORDER BY rowid DESC LIMIT :cap").all!(SQLite.pool(db), { owner, cap: 50.I64 })
+	History : { at : Str, recipient : Str, sender : Str, state : Str, attempts : I64, body : Str, delivery : Str }
+
+	history! : Sqlite.Db, Str => Try(List(History), Sqlite.QueryError)
+	history! = |db, owner| SQLite.query(history_sql).all!(SQLite.pool(db), { owner, cap: 50.I64 })
+
+	history_sql =
+		\\SELECT datetime(m.created,'unixepoch') AS at, m.sender,m.recipient,m.body,m.attempts,
+		\\    CASE WHEN m.state='claimed' AND until_at<=unixepoch() THEN
+		\\        CASE WHEN attempts>=5 THEN 'review' ELSE 'pending' END
+		\\        ELSE m.state END AS state,
+		\\    coalesce((SELECT 'Last webhook status ' || status FROM delivery_attempts
+		\\        WHERE event GLOB 'evt_' || m.id || '_*' ORDER BY rowid DESC LIMIT 1),
+		\\        'No webhook receipt') AS delivery
+		\\FROM messages m WHERE m.sender=:owner OR m.recipient=:owner ORDER BY m.rowid DESC LIMIT :cap
 
 	serve! : Sqlite.Db, Str, Str, List(Scope), Req => Res
 	serve! = |db, owner, grant, scopes, req| {
@@ -76,6 +88,15 @@ Error : [Storage, Refused(Str)]
 perform! : Sqlite.Db, Str, Mcp.Call => Try(JsonValue, Error)
 perform! = |db, owner, call| {
 	op = call.tool()
+	definition = definitions.find_first(|t| t.name == op) ? |_| Refused("Unknown operation.")
+	match (definition.input_schema.get("required"), call.arguments()) {
+		(Ok(Array(required)), Object(provided)) => {
+			if required.len() != provided.len() or !required.all(|arg| !((Mcp.text_argument(call, arg.as_str() ?? "") ?? "").trim().is_empty())) {
+				return Err(Refused("Use exactly the required fields, with nonempty string values."))
+			}
+		}
+		_ => return Err(Refused("Invalid tool arguments."))
+	}
 	field = |name| Mcp.text_argument(call, name) ?? ""
 	key = field("key")
 	body = field("body")
@@ -90,7 +111,7 @@ perform! = |db, owner, call| {
 	if op == "list_inbox" or op == "get_thread" {
 		rows : List(Mailbox.Message)
 		rows = if op == "list_inbox" {
-			SQLite.query("SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,body,created,state FROM messages WHERE recipient=:owner AND (state='pending' OR (state='claimed' AND until_at<=unixepoch())) AND attempts<5 ORDER BY rowid LIMIT :cap").all!(SQLite.pool(db), { owner, cap: 10.I64 }) ? |_| Storage
+			SQLite.query("SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,body,created,'pending' AS state FROM messages WHERE recipient=:owner AND (state='pending' OR (state='claimed' AND until_at<=unixepoch())) AND attempts<5 ORDER BY rowid LIMIT :cap").all!(SQLite.pool(db), { owner, cap: 10.I64 }) ? |_| Storage
 		} else {
 			SQLite.query("SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,body,created,state FROM messages WHERE thread=:thread AND (recipient=:owner OR sender=:owner) ORDER BY rowid LIMIT 50").all!(SQLite.pool(db), { owner, thread }) ? |_| Storage
 		}

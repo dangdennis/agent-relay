@@ -47,6 +47,9 @@ def csrf(body):
     return re.search('name="_csrf" value="([^"]+)"', body)[1]
 
 
+sessions = {}
+
+
 def authorize(user, scopes=('mail:read', 'mail:write')):
     callback = 'https://agent.example/callback'
     cid = json.loads(http('/oauth/register', dict(client_name='Test', redirect_uris=[callback],
@@ -54,6 +57,7 @@ def authorize(user, scopes=('mail:read', 'mail:write')):
     login, cookie = http('/login')
     _, cookie = http('/login', dict(username=user, password=env[user.upper() + '_PASSWORD'],
                      _csrf=csrf(login)), form=True, cookie=cookie, status=(302,303))
+    sessions[user] = cookie
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     target = '/oauth/authorize?' + urlencode(dict(client_id=cid, response_type='code',
@@ -102,6 +106,8 @@ def run():
     p = start()
     try:
         http('/mcp', {}, status=(401,))
+        http('/_rook/jobs', {}, status=(404,))
+        assert 'system-ui' in http('/relay.css')[0]
         cid, creds = authorize('dot')
         a = creds['access_token']
         b = authorize('duet')[1]['access_token']
@@ -112,6 +118,10 @@ def run():
         assert call(a,'send_message',recipient='dot',body='blocked',key='test') is None
         init = rpc(b, 'initialize', {'protocolVersion':'2025-11-25'})
         assert 'events' in init['result']['capabilities']
+        ver = '2026-07-28'
+        modern = rpc(b,'server/discover',{'_meta':{'io.modelcontextprotocol/protocolVersion':ver}},
+                     headers={'Mcp-Method':'server/discover','MCP-Protocol-Version':ver})
+        assert 'events' in modern['result']['capabilities']
         event = rpc(b,'events/list',{})['result']['events'][0]['name']
         assert event == 'inbox.message_created'
         delivery = dict(mode='webhook',url='https://events.example/test',
@@ -123,6 +133,7 @@ def run():
         sid = subscription['result']['id']
         assert sid == rpc(b,'events/subscribe',sub)['result']['id']
         send = dict(recipient='duet',body='Synthetic conflict',key='conflict')
+        assert call(a,'send_message',sender='duet',**send) is None
         msg = call(a,'send_message',**send)
         assert msg and msg == call(a,'send_message',**send)
         assert call(a,'send_message',**dict(send,body='different')) is None
@@ -156,6 +167,10 @@ def run():
         claim2 = call(a,'claim_message',id=reply['id'],key='answer')
         assert call(a,'acknowledge_message',**claim2,key='done')['processed']
         assert call(b,'list_inbox')['messages'] == []
+        home, cookie = http('/', cookie=sessions['duet'])
+        assert 'Synthetic conflict' in home and 'Last webhook status 204' in home
+        http('/logout',dict(_csrf=csrf(home)),form=True,cookie=cookie or sessions['duet'],status=(303,))
+        http('/',cookie=sessions['duet'],status=(303,))
         renewed = json.loads(http('/oauth/token',dict(client_id=cid,grant_type='refresh_token',
                              refresh_token=creds['refresh_token']),form=True)[0])
         http('/oauth/revoke',dict(client_id=cid,token=renewed['refresh_token']),form=True)
