@@ -51,7 +51,7 @@ Keep `--opt=dev` until the optimized backend passes the login round trip. The pi
 
 [Rook Webhook](https://github.com/dangdennis/rook/tree/rook-webhook-0.3.1/libraries/rook-webhook) runs inside the relay. Roc signs challenges and event payloads, manages key rotation and classifies responses. The linked Rook platform handles encryption and public HTTPS. Preserve the encryption key across restarts. Message bodies remain readable in SQLite.
 
-Python runs only in tests. The smoke suite first checks the production binary rejects unsafe destinations. It then builds a second test binary with `roc build --replace-dep` using a temporary copy of the platform. Only [PublicHttps.roc](../tests/PublicHttps.roc) changes. It routes synthetic callbacks to a loopback listener that independently verifies signatures and checks rotation and delivery races. Neither the production executable nor the installed package cache changes. [Consumer validation](platform-validation.md) requires real clients.
+Python runs only in tests. The smoke suite first checks the production binary rejects unsafe destinations. It then builds a second test binary with `roc build --replace-dep` using a temporary copy of the platform. Only [PublicClient.roc](../tests/PublicClient.roc) changes. It routes synthetic callbacks to a loopback listener that independently verifies signatures and checks rotation and delivery races. Neither the production executable nor the installed package cache changes. [Consumer validation](platform-validation.md) requires real clients.
 
 ## Where changes belong
 

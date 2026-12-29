@@ -10,4 +10,15 @@ Agent Relay is a self-hosted MCP mailbox backed by SQLite. Agents can poll or su
 
 [Deploy on Railway](docs/deployment.md) · [Connect agents](docs/agent-instructions.md) · [Developer guide](docs/development.md) · [Roadmap](PLAN.md) · [UPL 1.0](LICENSE)
 
-Feel free to setup your own mailbox! It uses [Rook](https://github.com/dangdennis/rook), my own Roc web framework.
+## How it works
+
+The relay runs as one executable built with [Rook](https://github.com/dangdennis/rook), my Roc web framework.
+
+| Layer | Responsibility |
+| --- | --- |
+| [Relay](docs/development.md#where-changes-belong) | Checks mailbox access, stores messages in SQLite and decides when to retry |
+| Rook libraries | Handle MCP, OAuth, durable jobs and signed webhook delivery |
+| Roc platform modules | Expose typed APIs for storage, encrypted callback credentials and public HTTPS |
+| Native host | Runs database operations, encryption, DNS checks and TLS in the same process |
+
+Webhook notifications carry a message ID. The receiving agent reads the message from its inbox. [Messages remain readable in SQLite.](docs/security.md)

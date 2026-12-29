@@ -1,14 +1,14 @@
 app [Context, program] {
-	auth: "https://github.com/dangdennis/rook/releases/download/rook-auth-0.3.1/FyEyv8pY5Xzao4minMNEAr5mTMQiPZcfqa3hQio6aLKa.tar.zst",
-	authdb: "https://github.com/dangdennis/rook/releases/download/rook-auth-sqlite-0.3.1/3JicYminEWQbgX1g5NDgHcnRZQKeNjtrrB8QJLikWRKx.tar.zst",
-	jobs: "https://github.com/dangdennis/rook/releases/download/rook-jobs-0.3.1/5tWEjwSGapq9H94o5vR79yX2616mPv6t1UMswVyxMb1R.tar.zst",
+	auth: "https://github.com/dangdennis/rook/releases/download/rook-auth-0.3.1/6Uh8j9QxEMKZpb92jCATZAWNjMsMo1fP422wfHZQusbF.tar.zst",
+	authdb: "https://github.com/dangdennis/rook/releases/download/rook-auth-sqlite-0.3.1/E2ikkXytZ5FcBjuEF5oFGNAAuyZwaKPtaiNeLHchpCS2.tar.zst",
+	jobs: "https://github.com/dangdennis/rook/releases/download/rook-jobs-0.3.1/BhjHePUHDP7F2JBw5Y64ok6gD5u619pWMCHjnULHuAJr.tar.zst",
 	mcp: "https://github.com/dangdennis/rook/releases/download/rook-mcp-0.3.1/3TexYw5RDZDLou5RXVcLj1yfQkeZLXDjPoi25emzfk2K.tar.zst",
-	pf: platform "https://github.com/dangdennis/rook/releases/download/rook-web-0.1-6969628/8ebn7wDj6rXGL2K5JKSVKrzzy1h5VNMAj94YECNjKfHu.tar.zst",
+	pf: platform "https://github.com/dangdennis/rook/releases/download/rook-web-0.1-cfa387f/AUKfpQLC1CmpNwnQKjJtKHzD6igpXhAKKEhWNC6K1R2y.tar.zst",
 	roc: "nightly-2026-12-26-fe36e5c",
 	rook: "https://github.com/dangdennis/rook/releases/download/rook-0.3.0/9fKELTHaLBRqZQWRidEmswTueNToFs6r4sJnC4yapwc.tar.zst",
-	serve: "https://github.com/dangdennis/rook/releases/download/rook-server-0.3.1/52gRiD87Rq9W2D3gZb8kX9XQqiA1ug4X1fxvPF52V7tC.tar.zst",
-	sql: "https://github.com/dangdennis/rook/releases/download/rook-sql-0.3.1/4Q2UMW9bGmnptoDt4k4RoW7nkCcn7dswfWvb9miYngMw.tar.zst",
-	webhook: "https://github.com/dangdennis/rook/releases/download/rook-webhook-0.3.1/E1i4J9W3DSEeGoKLLEsUi3JrfumKjM7DHw8WeJEiZenP.tar.zst",
+	serve: "https://github.com/dangdennis/rook/releases/download/rook-server-0.3.1/9wT2XuR8MqRHPg4bgYYcYzpCRc237yjE7vT44fkid8ZF.tar.zst",
+	sql: "https://github.com/dangdennis/rook/releases/download/rook-sql-0.3.1/68cvCEV1BgUGDzQr2AGEmJhgRfqY9E3F4L1RBvWAGkCC.tar.zst",
+	webhook: "https://github.com/dangdennis/rook/releases/download/rook-webhook-0.3.1/Fs5cGFUgdYGPk6SjbCzXRXoMhLu48UNazDk46XcwjS8Z.tar.zst",
 }
 
 import pf.Env

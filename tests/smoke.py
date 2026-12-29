@@ -430,6 +430,7 @@ class Receiver(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        assert self.headers.get_all("Content-Type") == ["application/json"]
         data = self.rfile.read(int(self.headers["Content-Length"]))
         obj = json.loads(data)
         event = self.headers["webhook-id"]
@@ -474,7 +475,7 @@ def build_fixture(work):
     platform = cache / "roc/packages" / Path(url).name.removesuffix(".tar.zst")
     fixture = work / "platform"
     shutil.copytree(platform, fixture)
-    shutil.copy("tests/PublicHttps.roc", fixture)
+    shutil.copy("tests/PublicClient.roc", fixture)
     binary = work / "smoke"
     subprocess.run(
         ["roc", "build", "--opt=dev", "--replace-dep", url, fixture / "main.roc",
