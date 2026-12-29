@@ -1,0 +1,24 @@
+--- a/build/libraries/rook-mcp/Mcp.roc
++++ b/build/libraries/rook-mcp/Mcp.roc
+@@ -126,0 +127,13 @@
++	event_result : Call, JsonValue -> Res
++	event_result = |call, result| success(call.id, result, call.modern)
++
++	event_error : Call, I64, Str, Str -> Res
++	event_error = |call, code, message, reason| json(
++		200,
++		Object([
++			("jsonrpc", String("2.0")),
++			("id", call.id),
++			("error", Object([("code", Number(code.to_str())), ("message", String(message)), ("data", Object([("reason", String(reason))]))])),
++		]),
++	)
++
+@@ -277,0 +291 @@
++		_ if ["events/list", "events/subscribe", "events/unsubscribe"].contains(method) => Call(Mcp.Call.{ id, tool: method, arguments: params, modern })
+@@ -302 +316 @@
+-		("capabilities", Object([("tools", Object([("listChanged", Bool(False))]))])),
++		("capabilities", Object([("events", Object([])), ("tools", Object([("listChanged", Bool(False))]))])),
+@@ -312 +326 @@
+-	("capabilities", Object([("tools", Object([]))])),
++	("capabilities", Object([("events", Object([])), ("tools", Object([]))])),

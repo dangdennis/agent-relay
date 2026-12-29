@@ -5,6 +5,7 @@ import html
 from http.client import HTTPConnection
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import socket
@@ -21,7 +22,7 @@ with socket.socket() as sock:
 base = f'http://127.0.0.1:{port}'
 env = dict(os.environ, RELAY_LOCAL='1', ROOK_PORT=str(port),
            DOT_PASSWORD=secrets.token_hex(20), DUET_PASSWORD=secrets.token_hex(20),
-           SECRET_KEY=secrets.token_hex(32))
+           SECRET_KEY=secrets.token_hex(32), WEBHOOK_ENCRYPTION_KEY=secrets.token_hex(32))
 
 
 def http(path, data=None, *, form=False, cookie='', token='', status=(200,), headers=None):
@@ -83,7 +84,8 @@ def call(token, name, **args):
 
 
 def start():
-    p = subprocess.Popen([os.environ.get('RELAY_BIN','build/relay')], env=env, stdout=subprocess.DEVNULL)
+    p = subprocess.Popen([str(Path(os.environ.get('RELAY_BIN','build/relay')).resolve())],
+                         env=env, cwd=Path(env['RELAY_DB']).parent, stdout=subprocess.DEVNULL)
     for _ in range(100):
         if p.poll() is not None:
             raise RuntimeError('relay stopped')
@@ -108,13 +110,38 @@ def run():
         assert call(read,'send_message',recipient='duet',body='blocked',key='test') is None
         assert call(a,'list_agents') == {'self':'dot','peer':'duet'}
         assert call(a,'send_message',recipient='dot',body='blocked',key='test') is None
+        init = rpc(b, 'initialize', {'protocolVersion':'2025-11-25'})
+        assert 'events' in init['result']['capabilities']
+        event = rpc(b,'events/list',{})['result']['events'][0]['name']
+        assert event == 'inbox.message_created'
+        delivery = dict(mode='webhook',url='https://events.example/test',
+                        secret='whsec_'+base64.b64encode(bytes(32)).decode())
+        sub = dict(name=event, arguments={}, delivery=delivery, ttlMs=600000)
+        assert 'error' in rpc(b,'events/subscribe',dict(sub,arguments={'owner':'dot'}))
+        subscription = rpc(b,'events/subscribe',sub)
+        assert 'result' in subscription, subscription
+        sid = subscription['result']['id']
+        assert sid == rpc(b,'events/subscribe',sub)['result']['id']
         send = dict(recipient='duet',body='Synthetic conflict',key='conflict')
         msg = call(a,'send_message',**send)
         assert msg and msg == call(a,'send_message',**send)
         assert call(a,'send_message',**dict(send,body='different')) is None
+        with sqlite3.connect(env['RELAY_DB']) as db:
+            for _ in range(60):
+                attempts = db.execute('select status from delivery_attempts').fetchall()
+                if attempts:
+                    break
+                time.sleep(.1)
+            assert attempts == [('204',)], (attempts,db.execute('select state,error from rook_jobs').fetchall())
+            sealed, = db.execute('select sealed from subscriptions').fetchone()
+            assert 'whsec' not in sealed and 'example' not in sealed
         p.kill()
         p.wait()
         p = start()
+        assert sid == rpc(b,'events/subscribe',sub)['result']['id']
+        del delivery['secret']
+        for _ in range(2):
+            assert 'result' in rpc(b, 'events/unsubscribe', sub)
         assert call(a,'list_inbox')['messages'] == []
         assert [m['id'] for m in call(b,'list_inbox')['messages']] == [msg['id']]
         assert call(a,'claim_message',id=msg['id'],key='unauthorized') is None
@@ -136,7 +163,7 @@ def run():
         with sqlite3.connect(env['RELAY_DB']) as db:
             assert db.execute('pragma integrity_check').fetchone() == ('ok',)
             assert db.execute('select count(*) from messages').fetchone() == (2,)
-        print('PASS OAuth, scopes, crash recovery, claims, retries, replies, acknowledgement, refresh and revocation')
+        print('PASS signed mock callbacks, subscriptions, OAuth, scopes, crash recovery, claims, retries, replies, acknowledgement, refresh and revocation')
     finally:
         p.terminate()
         p.wait(timeout=10)
@@ -144,5 +171,11 @@ def run():
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as d:
+        folder = Path(d) / 'scripts'
+        folder.mkdir()
+        # Run real callback encryption and signing, with the socket replaced in this temp directory.
+        helper = Path('scripts/callback.py').read_text()
+        fixture = Path('tests/receiver.py').read_text()
+        (folder / 'callback.py').write_text(helper.replace('if __name__', fixture+'\nif __name__'))
         env['RELAY_DB'] = d + '/relay.sqlite3'
         run()

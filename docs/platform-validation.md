@@ -15,3 +15,7 @@
 | Bidirectional 3 + 3, no context transfer | Untested |
 | Refresh, restart, retry, revocation | Untested on consumer hosts |
 | Unchanged calendar and no API charges | Untested |
+
+## Automated evidence
+
+A native Linux build against Rook 0.3.0 passed tests/smoke.py with two synthetic OAuth clients. The test uses real HTTP, an on-disk database, process death and restart, concurrent claims, scope restrictions, duplicate sends and replies, refresh and revocation. An isolated receiver substitutes for the final network hop and checks the challenge, signed event and payload. tests/test_callback.py checks invalid destinations, mixed public/private DNS, challenge rejection and key rotation. No real consumer run is represented by these checks.

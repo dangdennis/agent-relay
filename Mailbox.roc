@@ -1,3 +1,5 @@
+import Events
+import jobs.Jobs
 import auth.Token
 import mcp.Mcp
 import pf.Sqlite
@@ -22,8 +24,8 @@ Mailbox :: [].{
 	history! : Sqlite.Db, Str => Try(List(Message), Sqlite.QueryError)
 	history! = |db, owner| SQLite.query("SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,body,created,state FROM messages WHERE sender=:owner OR recipient=:owner ORDER BY rowid DESC LIMIT :cap").all!(SQLite.pool(db), { owner, cap: 50.I64 })
 
-	serve! : Sqlite.Db, Str, List(Scope), Req => Res
-	serve! = |db, owner, scopes, req| {
+	serve! : Sqlite.Db, Str, Str, List(Scope), Req => Res
+	serve! = |db, owner, grant, scopes, req| {
 		read = scopes.contains("mail:read")
 		write = scopes.contains("mail:write")
 		tools = definitions.keep_if(|t| if (t.read_only) read else write)
@@ -31,10 +33,16 @@ Mailbox :: [].{
 		match Mcp.receive(server, req) {
 			Reply(res) => res
 			Call(call) => {
+				if call.tool().starts_with("events/") {
+					return Events.handle!(db, grant, read, call)
+				}
 				outcome = match perform!(db, owner, call) {
 					Ok(value) => Done(value)
 					Err(Refused(reason)) => Failed(reason)
 					Err(Storage) => Failed("Storage unavailable. Retry with the same operation key.")
+				}
+				if call.tool() == "send_message" or call.tool() == "reply_message" {
+					Jobs.wake!()
 				}
 				Mcp.reply(call, outcome)
 			}
@@ -144,6 +152,7 @@ perform! = |db, owner, call| {
 					}
 					parent = if (op == "send_message") "" else id
 					SQLite.query("INSERT INTO messages(id,thread,parent,sender,recipient,body) VALUES(:new_id,:topic,nullif(:parent,''),:owner,:dest,:body)").execute!(conn, { new_id, topic, parent, owner, dest, body }) ? |_| Storage
+					Events.enqueue!(tx, dest, new_id) ? |_| Storage
 					Json.to_str({ id: new_id, thread: topic })
 				}
 			}

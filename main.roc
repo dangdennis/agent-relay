@@ -1,6 +1,7 @@
 app [Context, program] {
 	auth: "build/libraries/rook-auth/main.roc",
 	authdb: "build/libraries/rook-auth-sqlite/main.roc",
+	jobs: "build/libraries/rook-jobs/main.roc",
 	mcp: "build/libraries/rook-mcp/main.roc",
 	pf: platform "build/web/main.roc",
 	roc: "nightly-2026-12-26-fe36e5c",

@@ -10,6 +10,10 @@ Enable [daily backups](https://docs.railway.com/volumes/backups). Restore into a
 
 ## Prototype deployment
 
-Build the Dockerfile at repository root. Mount the volume, set PORT=8080, PUBLIC_BASE_URL to the exact public HTTPS origin without a trailing slash, SECRET_KEY to 32 random bytes encoded as hex and DOT_PASSWORD and DUET_PASSWORD to separate random passwords (at least 20 bytes). Keep all values stable across restarts. In a separate browser profile for each connection, sign in as dot or duet. The home page shows the last 50 messages and a disconnect control. No public signup. The prototype has no automatic message retention yet.
+Build the Dockerfile at repository root. Mount the volume, set PORT=8080, PUBLIC_BASE_URL to the exact public HTTPS origin without a trailing slash, SECRET_KEY and WEBHOOK_ENCRYPTION_KEY to separate 32-byte random values encoded as hex and DOT_PASSWORD and DUET_PASSWORD to separate random passwords (at least 20 bytes). Keep all values stable across restarts. In a separate browser profile for each connection, sign in as dot or duet. The home page shows the last 50 messages and a disconnect control. No public signup. The prototype has no automatic message retention yet.
 
 For a credential incident revoke existing grants and sessions before replacing environment credentials. Changing a password alone does not revoke OAuth grants.
+
+The host runs scripts/callback.py once per verification or delivery with an eight-second process timeout. The helper uses system Python, the OS trust store and cryptography AES-GCM. It receives inputs through an isolated environment. It opens no listener and cannot read the database through an application interface. Run from the project root. Keep the wrapping key available for restarts and backups. To replace a lost wrapping key, remove subscriptions and have clients subscribe afresh.
+
+The initial delivery profile supports only HTTPS port 443, zero event filter arguments and a finite grant of up to 24 hours. Shorter TTL requests are rounded down to seconds with a one-second minimum. Retries use the Rook Jobs default policy. Check delivery_attempts and rook_jobs for delivery status. Check receipts for completed operations. Keep database inspection private since receipt results may contain lease tokens.
