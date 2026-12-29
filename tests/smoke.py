@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 with socket.socket() as sock:
@@ -249,23 +249,25 @@ def wait_for_attempts(sid, expected):
         )
 
 
+@contextmanager
+def pause_callback(kind):
+    """Hold one HTTP response while the relay processes another request."""
+    started, resume = Event(), Event()
+    Receiver.pause = kind, started, resume
+    try:
+        yield started
+    finally:
+        Receiver.pause = None
+        resume.set()
+
+
 def check_gone(dot, duet, sub):
     target = dict(sub, delivery=dict(sub["delivery"], url="https://events.example/gone"))
     sid = rpc(duet, "events/subscribe", target)["result"]["id"]
-    work = Path(env["RELAY_DB"]).parent
-    hold = work / "hold"
-    hold.touch()
-    try:
+    with pause_callback("gone") as started:
         assert call(dot, "send_message", recipient="duet", key="before", body="Before renewal")
-        for _ in range(60):
-            if (work / "inflight").exists():
-                break
-            time.sleep(0.1)
-        else:
-            raise TimeoutError("callback never started")
+        assert started.wait(timeout=6), "callback never started"
         assert rpc(duet, "events/subscribe", target)["result"]["id"] == sid
-    finally:
-        hold.unlink()
     wait_for_attempts(sid, ["410"])
     assert "Active inbox subscriptions · 1" in console("duet")
 
@@ -289,8 +291,16 @@ def check_subscriptions(duet, sub, sid):
     assert "Active inbox subscriptions · 0" in console("duet")
     assert sid == rpc(duet, "events/subscribe", sub)["result"]["id"]
     remove = dict(sub, delivery={k: v for k, v in sub["delivery"].items() if k != "secret"})
-    for _ in range(2):
-        assert "result" in rpc(duet, "events/unsubscribe", remove)
+    # A slow renewal loses to both a newer renewal and an unsubscribe.
+    with ThreadPoolExecutor(1) as pool:
+        for method, params in [("events/subscribe", sub), ("events/unsubscribe", remove)]:
+            with pause_callback("verification") as started:
+                renewal = pool.submit(rpc, duet, "events/subscribe", sub)
+                assert started.wait(timeout=6), "renewal never started"
+                assert "result" in rpc(duet, method, params)
+            assert renewal.result()["error"]["code"] == -32603
+    assert "Active inbox subscriptions · 0" in console("duet")
+    assert "result" in rpc(duet, "events/unsubscribe", remove)
     assert "Active inbox subscriptions · 0" in console("duet")
 
 
@@ -406,6 +416,16 @@ def check_revocation(cid, creds, sub):
 class Receiver(BaseHTTPRequestHandler):
     """Only the test build routes callbacks to this loopback listener."""
 
+    pause = None
+
+    def wait_if_paused(self, kind):
+        pause = self.pause
+        if pause and pause[0] == kind:
+            Receiver.pause = None
+            _, started, resume = pause
+            started.set()
+            assert resume.wait(timeout=8), "test did not release the callback"
+
     def log_message(self, *_):
         pass
 
@@ -425,6 +445,7 @@ class Receiver(BaseHTTPRequestHandler):
         old, new = signature(bytes(32)), signature(bytes([1]) * 32)
         if obj.get("type") == "verification":
             assert signed in (old, new)
+            self.wait_if_paused("verification")
             self.send_response(200)
             self.end_headers()
             answer = "wrong" if self.path == "/reject" else obj["challenge"]
@@ -437,12 +458,7 @@ class Receiver(BaseHTTPRequestHandler):
         assert event == obj["eventId"] == f'evt_{obj["data"]["message_id"]}_{sid}'
         if self.path == "/gone":
             assert signed == new
-            work = Path(env["RELAY_DB"]).parent
-            (work / "inflight").touch()
-            for _ in range(100):
-                if not (work / "hold").exists():
-                    break
-                time.sleep(0.05)
+            self.wait_if_paused("gone")
             self.send_response(410)
         else:
             assert self.path == "/test" and signed == f"{new} {old}"

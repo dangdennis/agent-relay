@@ -43,9 +43,10 @@ Events :: [].{
 
 	step! : Sqlite.Db, Webhook, Jobs.Job => Jobs.Step
 	step! = |db, callback, job| {
-		details = JsonValue.parse(job.input) ?? Null
-		sid = string(details, "sid")
-		message = string(details, "message")
+		{ sid, message } = match notification(job.input) {
+			Ok(details) => details
+			Err(_) => return { next: Fail("invalid notification"), writes: [] }
+		}
 		event = job.id.to_str()
 		found : Try([Some({ sealed : Str, stamp : Str }), None], Sqlite.QueryError)
 		found = SQLite.query(delivery_sql).optional!(SQLite.pool(db), { sid, message })
@@ -79,6 +80,20 @@ Events :: [].{
 		{ next, writes }
 	}
 }
+
+notification : Str -> Try({ sid : Str, message : Str }, [Invalid])
+notification = |input| {
+	data : { sid : Str, message : Str }
+	data = JsonValue.parse_typed(input) ? |_| Invalid
+	if data.sid.is_empty() or data.message.is_empty() {
+		return Err(Invalid)
+	}
+	Ok(data)
+}
+
+expect notification(Json.to_str({ message: "m", sid: "s" })) == Ok({ message: "m", sid: "s" })
+expect notification("{}") == Err(Invalid)
+expect notification("{\"sid\":\"s\",\"message\":42}") == Err(Invalid)
 
 active_sql =
 	\\SELECT s.sid,datetime(min(s.expires,c.expires),'unixepoch') AS expires
@@ -132,49 +147,71 @@ catalog = {
 	Object([("events", Array([event]))])
 }
 
-subscription! : Sqlite.Db, Str, Webhook, Mcp.EventRequest => Try(JsonValue, [Storage, Invalid, Callback])
-subscription! = |db, grant, callback, call| {
-	name = event_name
-	if call.method() == ListEvents {
-		return Ok(catalog)
+Change : [ListEvents, Unsubscribe(Str), Subscribe({ sid : Str, url : Str, secret : Str, seconds : I64 })]
+
+parse_change : Str, Mcp.EventMethod, JsonValue -> Try(Change, [Invalid])
+parse_change = |grant, method, params| {
+	if method == ListEvents {
+		return Ok(ListEvents)
 	}
-	params = call.params()
 	delivery = params.get("delivery") ?? Null
 	url = string(delivery, "url")
 	args = params.get("arguments") ?? Object([])
-	if string(params, "name") != name or args != Object([]) or string(delivery, "mode") != "webhook" or !url.starts_with("https://") or url.count_utf8_bytes() > 4096 {
+	if string(params, "name") != event_name or args != Object([]) or string(delivery, "mode") != "webhook" {
 		return Err(Invalid)
 	}
-	sid = Codec.sha256_hex(Json.to_str({ name, grant, url }).to_utf8())
-	conn = SQLite.pool(db)
-	if call.method() == Unsubscribe {
-		SQLite.query("DELETE FROM subscriptions WHERE sid=:sid AND grant_id=:grant").execute!(conn, { sid, grant }) ? |_| Storage
-		return Ok(Object([]))
+	if !url.starts_with("https://") or url.count_utf8_bytes() > 4096 {
+		return Err(Invalid)
+	}
+	# Preserve the grant-bound ID across renewals, key rotations and upgrades.
+	sid = Codec.sha256_hex(Json.to_str({ name: event_name, grant, url }).to_utf8())
+	if method == Unsubscribe {
+		return Ok(Unsubscribe(sid))
 	}
 	seconds = lifetime(params.get("ttlMs") ?? Null)?
 	secret = string(delivery, "secret")
 	if !secret.starts_with("whsec_") {
 		return Err(Invalid)
 	}
-	current : [Some(Str), None]
-	current = SQLite.query("SELECT sealed FROM subscriptions WHERE sid=:sid AND grant_id=:grant AND expires>unixepoch()").optional!(conn, { sid, grant }) ? |_| Storage
-	destination = match current {
-		None => callback.register!({ subscription_id: sid, url, signing_secret: secret }) ? |_| Callback
-		Some(value) => {
-			existing = Destination.from_storage(value) ? |_| Storage
-			callback.renew!({ subscription_id: sid, destination: existing, signing_secret: secret }) ? |_| Callback
+	Ok(Subscribe({ sid, url, secret, seconds }))
+}
+
+subscription! : Sqlite.Db, Str, Webhook, Mcp.EventRequest => Try(JsonValue, [Storage, Invalid, Callback])
+subscription! = |db, grant, callback, call| {
+	change = parse_change(grant, call.method(), call.params()) ? |_| Invalid
+	conn = SQLite.pool(db)
+	{ sid, url, secret, seconds } = match change {
+		ListEvents => return Ok(catalog)
+		Unsubscribe(id) => {
+			SQLite.query("DELETE FROM subscriptions WHERE sid=:sid AND grant_id=:grant").execute!(conn, { sid: id, grant }) ? |_| Storage
+			return Ok(Object([]))
 		}
+		Subscribe(request) => request
+	}
+	expected : Str
+	expected = SQLite.query(current_sql).one!(conn, { sid, grant }) ? |_| Storage
+	destination = if expected.is_empty() {
+		callback.register!({ subscription_id: sid, url, signing_secret: secret }) ? |_| Callback
+	} else {
+		existing = Destination.from_storage(expected) ? |_| Storage
+		callback.renew!({ subscription_id: sid, destination: existing, signing_secret: secret }) ? |_| Callback
 	}
 	sealed = destination.to_storage()
 	refresh : Str
-	refresh = SQLite.query(renew_sql).one!(conn, { sid, grant, sealed, seconds }) ? |_| Storage
+	refresh = SQLite.query(renew_sql).one!(conn, { sid, grant, sealed, seconds, expected }) ? |_| Storage
 	Ok(Object([("id", String(sid)), ("refreshBefore", String(refresh)), ("cursor", Null), ("truncated", Bool(False))]))
 }
+
+# The encrypted envelope changes on every renewal. Compare it again in the
+# write so an in-flight challenge cannot undo a newer renewal or unsubscribe.
+# An empty value denotes no active subscription and cannot be a valid envelope.
+current_sql = "SELECT coalesce((SELECT sealed FROM subscriptions WHERE sid=:sid AND grant_id=:grant AND expires>unixepoch()),'')"
 
 renew_sql =
 	\\INSERT INTO subscriptions(sid,grant_id,sealed,expires)
 	\\SELECT :sid,:grant,:sealed,unixepoch()+:seconds
 	\\WHERE EXISTS (SELECT 1 FROM rook_oauth_connections WHERE id=:grant AND expires>unixepoch())
+	\\  AND (${current_sql})=:expected
 	\\ON CONFLICT(sid) DO UPDATE SET sealed=excluded.sealed,expires=excluded.expires
 	\\RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch')
 
