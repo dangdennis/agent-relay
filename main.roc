@@ -2,7 +2,7 @@ app [Context, program] {
 	auth: "https://github.com/dangdennis/rook/releases/download/rook-auth-0.3.1/6Uh8j9QxEMKZpb92jCATZAWNjMsMo1fP422wfHZQusbF.tar.zst",
 	authdb: "https://github.com/dangdennis/rook/releases/download/rook-auth-sqlite-0.3.1/E2ikkXytZ5FcBjuEF5oFGNAAuyZwaKPtaiNeLHchpCS2.tar.zst",
 	jobs: "https://github.com/dangdennis/rook/releases/download/rook-jobs-0.3.1/BhjHePUHDP7F2JBw5Y64ok6gD5u619pWMCHjnULHuAJr.tar.zst",
-	mcp: "https://github.com/dangdennis/rook/releases/download/rook-mcp-0.3.1/3TexYw5RDZDLou5RXVcLj1yfQkeZLXDjPoi25emzfk2K.tar.zst",
+	mcp: "https://github.com/dangdennis/rook/releases/download/rook-mcp-0.3.1/3L63i6FoUw12G7AmnQf16tMnZc7nQVLUY9jAsPBuV2T5.tar.zst",
 	pf: platform "https://github.com/dangdennis/rook/releases/download/rook-web-0.1-cfa387f/AUKfpQLC1CmpNwnQKjJtKHzD6igpXhAKKEhWNC6K1R2y.tar.zst",
 	roc: "nightly-2026-12-26-fe36e5c",
 	rook: "https://github.com/dangdennis/rook/releases/download/rook-0.3.0/9fKELTHaLBRqZQWRidEmswTueNToFs6r4sJnC4yapwc.tar.zst",

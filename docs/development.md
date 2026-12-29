@@ -64,6 +64,12 @@ Python runs only in tests. The smoke suite first checks the production binary re
 | [Store.roc](../Store.roc) | Participant reads, leases, atomic writes, budgets and replay receipts |
 | [Events.roc](../Events.roc) | Subscription verification, expiry, enqueue, callback results and retry policy |
 
+## Webhook registration
+
+A first subscription reserves its ID with a random token and zero expiry before the HTTPS challenge. It holds no credentials and receives no events. Failed verification removes the reservation. After a crash, the next attempt can replace it. Renewals keep the previous destination active during verification.
+
+The final write checks the grant and the original token or encrypted destination. A late response cannot undo an unsubscribe or overwrite a completed renewal. Expiry is capped at the grant deadline.
+
 ## Trace one exchange
 
 1. The owner grants a client `mail:read` and `mail:write`. The OAuth connection selects the mailbox. `list_agents` returns its identity and permitted peer.

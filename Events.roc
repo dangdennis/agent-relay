@@ -188,10 +188,17 @@ subscription! = |db, grant, callback, call| {
 		}
 		Subscribe(request) => request
 	}
-	expected : Str
-	expected = SQLite.query(current_sql).one!(conn, { sid, grant }) ? |_| Storage
-	destination = if expected.is_empty() {
-		callback.register!({ subscription_id: sid, url, signing_secret: secret }) ? |_| Callback
+	prior : { sealed : Str, expires : I64 }
+	prior = SQLite.query(prepare_sql).one!(conn, { sid, grant }) ? |_| Storage
+	expected = prior.sealed
+	destination = if prior.expires == 0 {
+		match callback.register!({ subscription_id: sid, url, signing_secret: secret }) {
+			Ok(verified) => verified
+			Err(_) => {
+				SQLite.query(cancel_sql).execute!(conn, { sid, grant, expected }) ? |_| Storage
+				return Err(Callback)
+			}
+		}
 	} else {
 		existing = Destination.from_storage(expected) ? |_| Storage
 		callback.renew!({ subscription_id: sid, destination: existing, signing_secret: secret }) ? |_| Callback
@@ -202,17 +209,29 @@ subscription! = |db, grant, callback, call| {
 	Ok(Object([("id", String(sid)), ("refreshBefore", String(refresh)), ("cursor", Null), ("truncated", Bool(False))]))
 }
 
-# The encrypted envelope changes on every renewal. Compare it again in the
-# write so an in-flight challenge cannot undo a newer renewal or unsubscribe.
-# An empty value denotes no active subscription and cannot be a valid envelope.
-current_sql = "SELECT coalesce((SELECT sealed FROM subscriptions WHERE sid=:sid AND grant_id=:grant AND expires>unixepoch()),'')"
-
-renew_sql =
+# Reserve new registrations before the challenge, without storing credentials.
+# An expiry of zero excludes pending rows from the console and delivery.
+# A renewal keeps its active destination until the replacement is verified.
+prepare_sql =
 	\\INSERT INTO subscriptions(sid,grant_id,sealed,expires)
-	\\SELECT :sid,:grant,:sealed,unixepoch()+:seconds
-	\\WHERE EXISTS (SELECT 1 FROM rook_oauth_connections WHERE id=:grant AND expires>unixepoch())
-	\\  AND (${current_sql})=:expected
-	\\ON CONFLICT(sid) DO UPDATE SET sealed=excluded.sealed,expires=excluded.expires
+	\\SELECT :sid,id,hex(randomblob(16)),0 FROM rook_oauth_connections
+	\\WHERE id=:grant AND expires>unixepoch()
+	\\ON CONFLICT(sid) DO UPDATE SET
+	\\  sealed=iif(subscriptions.expires>unixepoch(),subscriptions.sealed,excluded.sealed),
+	\\  expires=iif(subscriptions.expires>unixepoch(),subscriptions.expires,0)
+	\\WHERE subscriptions.grant_id=:grant
+	\\RETURNING sealed,expires
+
+cancel_sql = "DELETE FROM subscriptions WHERE sid=:sid AND grant_id=:grant AND expires=0 AND sealed=:expected"
+
+# Only finish the exact reservation or renewal that started the challenge.
+# Unsubscribe deletes the row, and a newer registration changes the token.
+renew_sql =
+	\\UPDATE subscriptions SET sealed=:sealed,expires=min(unixepoch()+:seconds,c.expires)
+	\\FROM rook_oauth_connections c
+	\\WHERE subscriptions.sid=:sid AND subscriptions.grant_id=:grant
+	\\  AND c.id=:grant AND c.expires>unixepoch() AND subscriptions.sealed=:expected
+	\\  AND (subscriptions.expires=0 OR subscriptions.expires>unixepoch())
 	\\RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch')
 
 lifetime : JsonValue -> Try(I64, [Invalid])

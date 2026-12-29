@@ -208,6 +208,8 @@ def subscribe(duet):
     wrong = dict(sub, delivery=dict(delivery, url="https://events.example/reject"))
     assert rpc(duet, "events/subscribe", wrong)["error"]["code"] == -32015
     assert "Active inbox subscriptions · 0" in console("duet")
+    with sqlite3.connect(env["RELAY_DB"]) as db:
+        assert db.execute("SELECT count(*) FROM subscriptions").fetchone() == (0,)
     subscription = rpc(duet, "events/subscribe", sub)
     assert "result" in subscription, subscription
     sid = subscription["result"]["id"]
@@ -291,14 +293,19 @@ def check_subscriptions(duet, sub, sid):
     assert "Active inbox subscriptions · 0" in console("duet")
     assert sid == rpc(duet, "events/subscribe", sub)["result"]["id"]
     remove = dict(sub, delivery={k: v for k, v in sub["delivery"].items() if k != "secret"})
-    # A slow renewal loses to both a newer renewal and an unsubscribe.
+
+    def race(method, params, active):
+        with pause_callback("verification") as started:
+            pending = pool.submit(rpc, duet, "events/subscribe", sub)
+            assert started.wait(timeout=6), "verification never started"
+            assert f"Active inbox subscriptions · {active}" in console("duet")
+            assert "result" in rpc(duet, method, params)
+        assert pending.result()["error"]["code"] == -32603
+
     with ThreadPoolExecutor(1) as pool:
-        for method, params in [("events/subscribe", sub), ("events/unsubscribe", remove)]:
-            with pause_callback("verification") as started:
-                renewal = pool.submit(rpc, duet, "events/subscribe", sub)
-                assert started.wait(timeout=6), "renewal never started"
-                assert "result" in rpc(duet, method, params)
-            assert renewal.result()["error"]["code"] == -32603
+        race("events/subscribe", sub, active=1)  # A newer renewal wins.
+        race("events/unsubscribe", remove, active=1)  # Cancel a renewal.
+        race("events/unsubscribe", remove, active=0)  # Cancel a first registration.
     assert "Active inbox subscriptions · 0" in console("duet")
     assert "result" in rpc(duet, "events/unsubscribe", remove)
     assert "Active inbox subscriptions · 0" in console("duet")
@@ -396,7 +403,15 @@ def check_budget(dot, duet):
 
 
 def check_revocation(cid, creds, sub):
-    assert "result" in rpc(creds["access_token"], "events/subscribe", sub)
+    # A subscription may never promise delivery beyond the OAuth grant.
+    with sqlite3.connect(env["RELAY_DB"]) as db:
+        deadline = db.execute(
+            "UPDATE rook_oauth_connections SET expires=unixepoch()+120 WHERE client=? "
+            "RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch')",
+            (cid,),
+        ).fetchone()[0]
+    registered = rpc(creds["access_token"], "events/subscribe", sub)["result"]
+    assert registered["refreshBefore"] == deadline
     assert "Active inbox subscriptions · 1" in console("dot")
     renewed = json.loads(
         http(
