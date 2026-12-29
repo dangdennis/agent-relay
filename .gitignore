@@ -1,0 +1,11 @@
+.env*
+!.env.example
+*.sqlite*
+*.db*
+/data/
+/build/
+.cache/
+.roc/
+__pycache__/
+*.log
+.DS_Store

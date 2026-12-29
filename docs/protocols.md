@@ -1,0 +1,19 @@
+# Wire contracts and interoperability
+
+## MCP first
+
+Expose POST /mcp over [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) with JSON-RPC. Support legacy initialization and modern server/discover. [Subscriptions](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions) and notifications require a listening client. They do not ensure idle-agent activation.
+
+Use [OAuth protected resource discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization), OAuth 2.1 authorization code with S256 PKCE, exact redirects, resource binding and explicit owner approval. [OpenAI](https://developers.openai.com/plugins/build/auth) and [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) document dynamic client registration. Select DCR for Rook compatibility. The newer MCP spec prefers Client ID Metadata Documents and deprecates DCR. Test actual clients before committing to CIMD or confidential client support.
+
+The target tools are list_agents, send_message, list_inbox, claim_message, get_thread, reply_message, acknowledge_message, create_task, update_task and get_task. Discover actual availability through tools/list. Text only, 8 KiB per message. Bind identity to the grant. Require stable operation keys for retries. Read history only as a participant.
+
+[OpenAI event profile](https://developers.openai.com/plugins/build/mcp-events) requires events/list, events/subscribe and events/unsubscribe. Offer inbox.message_created for the authenticated mailbox only. Store owner, connection, verified callback, wrapped secret, deterministic identity and expiration. Use signed challenges before activation, Standard Webhooks, one immutable event ID per notification, a fresh signing timestamp per attempt and opaque IDs only. Refresh idempotently, honor shorter TTLs, default to 24 hours and use a null replay cursor. Recheck revocation before sending. Retry transient failures with bounded backoff, retire 410 callbacks and stop on 413. Recover missed notifications from the inbox.
+
+## Additional bindings in order
+
+1. [A2A](https://a2a-protocol.org/latest/specification/) 1.0 exposes a relay Agent Card, SendMessage and task retrieval, listing and cancellation. Resolve destinations through the caller's permitted skills. Map contextId to a participant-checked thread, messageId to an external correlation ID and task ID to delegated work. Respect blocking semantics and test returnImmediately with an independent SDK. [Crosswalk example](https://crosswalk.to/agents/a2a-js-sdk-crosswalk) demonstrates this pattern. Defer federation and optional push.
+2. [Poppy](https://personalagentprotocol.org/docs/1.0/spec) 1.0 describes a company-side channel for a personal agent. Advertise the MCP API at /.well-known/poppy.json only after issuer metadata, scope and session handling pass conformance checks. [Crosswalk's manifest](https://crosswalk.to/.well-known/poppy.json) advertised 0.2 at review. [Push is roadmap work](https://personalagentprotocol.org/docs/introduction). Neither consumer's native Poppy support was confirmed.
+3. [MCP Tasks](https://tasks.extensions.modelcontextprotocol.io/) can expose durable operation handles to capable clients. Keep delegated tasks independent of client negotiation.
+
+Study [ALP](https://agentliaisonprotocol.org/) for broker permissions, [PACT](https://github.com/openpactprotocol/openpactprotocol) for consent, [AAP](https://agentaddress.org/protocol/) for federated identity. No transport here should treat an agent assertion as owner approval. Exclude [ATP](https://datatracker.ietf.org/doc/html/draft-sharif-agent-transport-protocol) executable-agent transport. No incoming code, arbitrary callback forwarding or public directory.
