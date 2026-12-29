@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+sed -i 's@"https://github.com/roc-lang/http/releases/[^"]*"@"../http/main.roc"@' build/web/main.roc
+sed -i -e 's@"https://github.com/roc-lang/http/releases/[^"]*"@"../../http/main.roc"@' \
+       -e 's@"https://github.com/dangdennis/rook/releases/download/rook-web-[^"]*"@"../../web/main.roc"@' build/libraries/*/main.roc

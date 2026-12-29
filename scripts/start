@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+umask 077
+if ! grep -q ' /data ' /proc/self/mountinfo || [ ! -w /data ]; then
+    echo 'Mount a writable persistent volume at /data.' >&2
+    exit 1
+fi
+unset RELAY_LOCAL
+exec ./relay
