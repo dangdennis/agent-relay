@@ -30,6 +30,7 @@ import sql.Migrate
 import sql.SQLite
 import Mailbox
 import Store
+import Views
 import Events
 import jobs.Runner
 import jobs.Jobs
@@ -121,7 +122,7 @@ login! = |ctx, req| {
 
 pages : List(Route.Action(Web.Context, Res, Route.Errors([])))
 pages = [
-	Route.get("/relay.css").handle(|_| Ok(Res.text(styles).with_content_type("text/css; charset=utf-8"))),
+	Route.get("/relay.css").handle(|_| Ok(Res.text(Views.styles).with_content_type("text/css; charset=utf-8"))),
 	Route.post("/logout").handle(
 		|i| {
 			for account in i.context.accounts {
@@ -184,19 +185,7 @@ login_page = |req, ctx, { status, problem }| page(
 	req,
 	ctx,
 	{ title: "Sign in to a mailbox", status },
-	|csrf| [
-		Html.p([], [Html.text("Use the mailbox credentials from your deployment. Only sign in to a connector you set up yourself.")]),
-		Html.when(!problem.is_empty(), Html.p([Attr.role("alert")], [Html.text(problem)])),
-		Html.form(
-			[Attr.method("post")],
-			[
-				csrf,
-				Html.label([], [Html.text("Mailbox name "), Html.input([Attr.name("username"), Attr.autocomplete("username"), Attr.required])]),
-				Html.label([], [Html.text("Password "), Html.input([Attr.name("password"), Attr.type_("password"), Attr.autocomplete("current-password"), Attr.required])]),
-				Html.button([], [Html.text("Sign in")]),
-			],
-		),
-	],
+	|csrf| Views.login(csrf, problem),
 )
 
 sign_in! : Req, Web.Context, SignIn.Submitted => Answer
@@ -215,51 +204,13 @@ sign_in! = |req, ctx, submitted| {
 home! : Req, Web.Context, Logins.Login => Answer
 home! = |req, ctx, login| {
 	rows = Store.history!(ctx.db, login.owner()) ? |_| Unavailable
+	subscriptions = Events.active!(SQLite.pool(ctx.db), login.owner()) ? |_| Unavailable
 	connections = OAuth.connections!(ctx.agents, login, req.time() ? |_| Unavailable)?
 	page(
 		req,
 		ctx,
 		{ title: "${login.owner()} mailbox", status: 200 },
-		|csrf| [
-			Html.small([], [Html.text("Latest 50 messages · Times in UTC")]),
-			Html.when(rows.is_empty(), Html.p([], [Html.text("No messages yet. Connect both agents and send a test request.")])),
-			Html.ul(
-				[],
-				rows.map(
-					|row| Html.li(
-						[],
-						[
-							Html.span([], [Html.text(row.state)]),
-							Html.strong([], [Html.text("${row.sender} → ${row.recipient}")]),
-							Html.p([], [Html.text(row.body)]),
-							Html.small([], [Html.text("${row.at} · ${row.attempts.to_str()} claims · ${row.delivery}")]),
-						],
-					),
-				),
-			),
-			Html.form([Attr.class("quiet"), Attr.method("post"), Attr.action("/logout")], [csrf, Html.button([], [Html.text("Sign out")])]),
-			Html.when(connections.is_empty(), Html.p([], [Html.text("No active OAuth connections for this mailbox.")])),
-			Html.h2([], [Html.text("Connected agents")]),
-			Html.ul(
-				[],
-				connections.map(
-					|connection| Html.li(
-						[],
-						[
-							Html.form(
-								[Attr.method("post"), Attr.action("/agents/disconnect")],
-								[
-									csrf,
-									Html.input([Attr.type_("hidden"), Attr.name("id"), Attr.value(connection.id)]),
-									Html.text("${connection.client}: ${connection.scope} "),
-									Html.button([], [Html.text("Disconnect")]),
-								],
-							),
-						],
-					),
-				),
-			),
-		],
+		|csrf| Views.home(csrf, rows, connections, subscriptions),
 	)
 }
 
@@ -310,32 +261,3 @@ answer! = |req, ctx, login| match OAuth.consent!(ctx.agents, req) {
 		}
 	}
 }
-
-styles : Str
-styles =
-	\\:root{font:16px/1.55 system-ui,sans-serif;color:#152f33;background:#f5f7f5;--ink:#113938;--green:#006f58;--edge:#d3dfda}
-	\\*{box-sizing:border-box}
-	\\body{margin:0}
-	\\main{max-width:48rem;margin:0 auto;padding:clamp(1rem,5vw,3rem)}
-	\\header{display:flex;align-items:center;gap:.65rem;font-weight:700;letter-spacing:-.04em;font-size:1.2rem;border-bottom:1px solid var(--edge);padding-bottom:1.35rem}
-	\\header:before{content:'⇄';font:700 1.45rem/2.1rem system-ui;text-align:center;background:var(--ink);color:#bdfdcd;width:2.1rem;border-radius:.5rem}
-	\\h1,h2{font-weight:650;letter-spacing:-.04em;line-height:1.15;overflow-wrap:anywhere}
-	\\h1{font-size:clamp(1.8rem,6vw,2.5rem);margin:2.3rem 0 1rem}
-	\\h2{font-size:1.3rem;margin-top:2.3rem}
-	\\p{margin:.6rem 0 1rem;overflow-wrap:anywhere}
-	\\small{color:#526965;font-size:.84rem}
-	\\ul{padding:0;list-style:none}
-	\\li,main>form{padding:1.15rem;background:white;border:1px solid var(--edge);border-radius:.8rem;margin:.6rem 0}
-	\\li p{white-space:pre-wrap}
-	\\li form{display:flex;gap:1rem;align-items:center;justify-content:space-between;flex-wrap:wrap}
-	\\label{display:block;font-size:.95rem;font-weight:600;margin-bottom:1.15rem}
-	\\input:not([type=checkbox]){display:block;width:100%;padding:.7rem;border-radius:.42rem;border:1px solid #93aba2;font:inherit;margin-top:.35rem}
-	\\input[type=checkbox]{accent-color:var(--green)}
-	\\button{cursor:pointer;font:600 .94rem/1.5 system-ui;background:var(--green);color:#fff;border:0;border-radius:.45rem;padding:.65rem 1.1rem}
-	\\button:hover{background:var(--ink)}
-	\\button+button,li button,.quiet button{background:#e4eee9;color:var(--ink);margin-left:.3rem}
-	\\button+button:hover,li button:hover,.quiet button:hover{background:#d4e4db}
-	\\:focus-visible{outline:3px solid #4588df;outline-offset:3px}
-	\\span{float:right;font-size:.8rem;color:var(--green);font-weight:650;background:#e1f6ea;border-radius:.3rem;padding:.1rem .55rem}
-	\\.quiet{padding:0;margin:1rem 0;background:none;border:0;text-align:right}
-	\\[role=alert]{color:#a23226}

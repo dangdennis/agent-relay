@@ -29,10 +29,14 @@ Events :: [].{
 		}
 	}
 
+	Subscription : { sid : Str, expires : Str }
+
+	active! : SQLite.Connection, Str => Try(List(Subscription), Sqlite.QueryError)
+	active! = |conn, owner| SQLite.query(active_sql).all!(conn, { owner, now: Jobs.now!().to_unix_seconds() })
+
 	enqueue! : Sqlite.Transaction, Str, Str => Try({}, [Storage])
 	enqueue! = |tx, owner, message| {
-		ids : List({ sid : Str })
-		ids = SQLite.query("SELECT s.sid FROM subscriptions s JOIN rook_oauth_connections c ON s.grant_id=c.id WHERE c.owner=:owner AND min(s.expires,c.expires)>:now").all!(SQLite.within(tx), { owner, now: Jobs.now!().to_unix_seconds() }) ? |_| Storage
+		ids = active!(SQLite.within(tx), owner) ? |_| Storage
 		for row in ids {
 			id = Jobs.Id.parse("evt_${message}_${row.sid}") ? |_| Storage
 			_ = Jobs.enqueue!(tx, { id, stage: "notify", input: Json.to_str({ message, sid: row.sid }) }, Jobs.now!()) ? |_| Storage
@@ -47,7 +51,7 @@ Events :: [].{
 		message = string(details, "message")
 		event = job.id.to_str()
 		found : Try([Some({ sealed : Str, stamp : Str }), None], Sqlite.QueryError)
-		found = SQLite.query("SELECT s.sealed,strftime('%Y-%m-%dT%H:%M:%SZ',m.created,'unixepoch') AS stamp FROM subscriptions s JOIN rook_oauth_connections c ON s.grant_id=c.id JOIN messages m ON m.recipient=c.owner WHERE s.sid=:sid AND m.id=:message AND m.state='pending' AND min(c.expires,s.expires)>unixepoch()").optional!(SQLite.pool(db), { sid, message })
+		found = SQLite.query(delivery_sql).optional!(SQLite.pool(db), { sid, message })
 		status = match found {
 			Err(_) => return { next: Retry("storage"), writes: [] }
 			Ok(None) => return { next: Complete, writes: [] }
@@ -58,10 +62,36 @@ Events :: [].{
 		if status == "410" {
 			return { next: Fail("gone"), writes: writes.append(Exec(|tx| tx.execute!({ query: "DELETE FROM subscriptions WHERE sid=:sid AND :status='410'", params: { sid, status } }))) }
 		}
-		next = if (status.starts_with("2")) Complete else if (status == "transport" or status.starts_with("5") or status == "429" or status == "408") Retry("temporary failure") else Fail("callback rejected")
-		{ next, writes }
+		{ next: classify(status), writes }
 	}
 }
+
+active_sql =
+	\\SELECT s.sid,datetime(min(s.expires,c.expires),'unixepoch') AS expires
+	\\FROM subscriptions s JOIN rook_oauth_connections c ON s.grant_id=c.id
+	\\WHERE c.owner=:owner AND min(s.expires,c.expires)>:now
+	\\ORDER BY expires
+
+# Recheck the grant and pending state after queueing, before calling the network.
+delivery_sql =
+	\\SELECT s.sealed,strftime('%Y-%m-%dT%H:%M:%SZ',m.created,'unixepoch') AS stamp
+	\\FROM subscriptions s JOIN rook_oauth_connections c ON s.grant_id=c.id
+	\\JOIN messages m ON m.recipient=c.owner
+	\\WHERE s.sid=:sid AND m.id=:message AND m.state='pending'
+	\\  AND min(c.expires,s.expires)>unixepoch()
+
+classify : Str -> Jobs.Next
+classify = |status| match status {
+	_ if status.starts_with("2") => Complete
+	_ if status.starts_with("5") or ["transport", "429", "408"].contains(status) => Retry("temporary failure")
+	_ => Fail("callback rejected")
+}
+
+expect classify("204") == Complete
+expect classify("429") == Retry("temporary failure")
+expect classify("503") == Retry("temporary failure")
+expect classify("transport") == Retry("temporary failure")
+expect classify("302") == Fail("callback rejected")
 
 string : JsonValue, Str -> Str
 string = |obj, name| (obj.get(name) ?? Null).as_str() ?? ""
@@ -73,19 +103,26 @@ callback! = |input| {
 	Ok(out.stdout_utf8)
 }
 
+event_name = "inbox.message_created"
+
+catalog : JsonValue
+catalog = {
+	schema = |properties, required| Object([("type", String("object")), ("properties", Object(properties)), ("required", Array(required)), ("additionalProperties", Bool(False))])
+	event = Object([
+		("name", String(event_name)),
+		("description", String("New message for this mailbox. Check list_inbox and claim pending items.")),
+		("delivery", Array([String("webhook")])),
+		("inputSchema", schema([], [])),
+		("payloadSchema", schema([("message_id", Object([("type", String("string"))]))], [String("message_id")])),
+	])
+	Object([("events", Array([event]))])
+}
+
 subscription! : Sqlite.Db, Str, Mcp.Call => Try(JsonValue, [Storage, Invalid, Callback])
 subscription! = |db, grant, call| {
-	name = "inbox.message_created"
+	name = event_name
 	if call.tool() == "events/list" {
-		schema = |properties, required| Object([("type", String("object")), ("properties", Object(properties)), ("required", Array(required)), ("additionalProperties", Bool(False))])
-		event = Object([
-			("name", String(name)),
-			("description", String("New message for this mailbox. Check list_inbox and claim pending items.")),
-			("delivery", Array([String("webhook")])),
-			("inputSchema", schema([], [])),
-			("payloadSchema", schema([("message_id", Object([("type", String("string"))]))], [String("message_id")])),
-		])
-		return Ok(Object([("events", Array([event]))]))
+		return Ok(catalog)
 	}
 	params = call.arguments()
 	delivery = params.get("delivery") ?? Null
@@ -100,17 +137,7 @@ subscription! = |db, grant, call| {
 		SQLite.query("DELETE FROM subscriptions WHERE sid=:sid AND grant_id=:grant").execute!(conn, { sid, grant }) ? |_| Storage
 		return Ok(Object([]))
 	}
-	seconds = match params.get("ttlMs") ?? Null {
-		Null => 86400.I64
-		Number(text) => {
-			ttl = I64.from_str(text) ? |_| Invalid
-			if ttl < 1000 {
-				return Err(Invalid)
-			}
-			if (ttl > 86400000) 86400 else ttl // 1000
-		}
-		_ => return Err(Invalid)
-	}
+	seconds = lifetime(params.get("ttlMs") ?? Null)?
 	secret = string(delivery, "secret")
 	if !secret.starts_with("whsec_") {
 		return Err(Invalid)
@@ -123,6 +150,31 @@ subscription! = |db, grant, call| {
 	}
 	sealed = callback!(Json.to_str({ sid, previous, verify: { url, secret } }))?
 	refresh : Str
-	refresh = SQLite.query("INSERT INTO subscriptions(sid,grant_id,sealed,expires) SELECT :sid,:grant,:sealed,unixepoch()+:seconds WHERE EXISTS (SELECT 1 FROM rook_oauth_connections WHERE id=:grant AND expires>unixepoch()) ON CONFLICT(sid) DO UPDATE SET sealed=excluded.sealed,expires=excluded.expires RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch')").one!(conn, { sid, grant, sealed, seconds }) ? |_| Storage
+	refresh = SQLite.query(renew_sql).one!(conn, { sid, grant, sealed, seconds }) ? |_| Storage
 	Ok(Object([("id", String(sid)), ("refreshBefore", String(refresh)), ("cursor", Null), ("truncated", Bool(False))]))
 }
+
+renew_sql =
+	\\INSERT INTO subscriptions(sid,grant_id,sealed,expires)
+	\\SELECT :sid,:grant,:sealed,unixepoch()+:seconds
+	\\WHERE EXISTS (SELECT 1 FROM rook_oauth_connections WHERE id=:grant AND expires>unixepoch())
+	\\ON CONFLICT(sid) DO UPDATE SET sealed=excluded.sealed,expires=excluded.expires
+	\\RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch')
+
+lifetime : JsonValue -> Try(I64, [Invalid])
+lifetime = |value| match value {
+	Null => Ok(86400.I64)
+	Number(text) => {
+		ttl = I64.from_str(text) ? |_| Invalid
+		if ttl < 1000 {
+			return Err(Invalid)
+		}
+		Ok(if (ttl > 86400000) 86400 else ttl // 1000)
+	}
+	_ => Err(Invalid)
+}
+
+expect lifetime(Null) == Ok(86400)
+expect lifetime(Number("999")) == Err(Invalid)
+expect lifetime(Number("1500")) == Ok(1)
+expect lifetime(Number("86400001")) == Ok(86400)
