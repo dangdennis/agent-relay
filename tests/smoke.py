@@ -204,7 +204,7 @@ def subscribe(duet):
     return sub, sid
 
 
-def check_delivery(dot):
+def check_delivery(dot, sid):
     send = dict(recipient="duet", body="Synthetic conflict", key="conflict")
     assert call(dot, "send_message", sender="duet", **send) is None
     for invalid in [dict(body="  "), dict(body=123), dict(key="x" * 129), dict(body="x" * 8193)]:
@@ -212,19 +212,53 @@ def check_delivery(dot):
     msg = call(dot, "send_message", **send)
     assert msg and msg == call(dot, "send_message", **send)
     assert call(dot, "send_message", **dict(send, body="different")) is None
+    wait_for_attempts(sid, ["204"])
     with sqlite3.connect(env["RELAY_DB"]) as db:
-        for _ in range(60):
-            attempts = db.execute("select status from delivery_attempts").fetchall()
-            if attempts:
-                break
-            time.sleep(0.1)
-        assert attempts == [("204",)], (
-            attempts,
-            db.execute("select state,error from rook_jobs").fetchall(),
-        )
         (sealed,) = db.execute("select sealed from subscriptions").fetchone()
         assert "whsec" not in sealed and "example" not in sealed
     return send, msg
+
+
+def wait_for_attempts(sid, expected):
+    with sqlite3.connect(env["RELAY_DB"]) as db:
+        for _ in range(60):
+            rows = db.execute(
+                "SELECT status FROM delivery_attempts WHERE sid=? ORDER BY rowid", (sid,)
+            )
+            attempts = [row[0] for row in rows]
+            if len(attempts) >= len(expected):
+                break
+            time.sleep(0.1)
+        assert attempts == expected, (
+            attempts,
+            db.execute("SELECT state,error FROM rook_jobs").fetchall(),
+        )
+
+
+def check_gone(dot, duet, sub):
+    target = dict(sub, delivery=dict(sub["delivery"], url="https://events.example/gone"))
+    sid = rpc(duet, "events/subscribe", target)["result"]["id"]
+    work = Path(env["RELAY_DB"]).parent
+    hold = work / "hold"
+    hold.touch()
+    try:
+        assert call(dot, "send_message", recipient="duet", key="before", body="Before renewal")
+        for _ in range(60):
+            if (work / "inflight").exists():
+                break
+            time.sleep(0.1)
+        else:
+            raise TimeoutError("callback never started")
+        assert rpc(duet, "events/subscribe", target)["result"]["id"] == sid
+    finally:
+        hold.unlink()
+    wait_for_attempts(sid, ["410"])
+    assert "Active inbox subscriptions · 1" in console("duet")
+
+    # A 410 for the current subscription still removes it.
+    assert call(dot, "send_message", recipient="duet", key="after", body="After renewal")
+    wait_for_attempts(sid, ["410", "410"])
+    assert "Active inbox subscriptions · 0" in console("duet")
 
 
 def console(user):
@@ -342,13 +376,14 @@ def run():
     with running(os.environ.get("RELAY_PREVIOUS_BIN", binary), crash=True):
         cid, creds, dot, duet = check_access()
         sub, sid = subscribe(duet)
-        send, msg = check_delivery(dot)
+        send, msg = check_delivery(dot, sid)
     with running(binary):
         assert msg == call(dot, "send_message", **send)
         check_subscriptions(duet, sub, sid)
         check_exchange(dot, duet, msg)
         check_review(dot, duet)
         check_budget(dot, duet)
+        check_gone(dot, duet, sub)
         check_logout()
         check_revocation(cid, creds, sub)
     print(

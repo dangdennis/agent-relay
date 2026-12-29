@@ -36,8 +36,8 @@ Events :: [].{
 
 	enqueue! : Sqlite.Transaction, Str, Str => Try({}, [Storage])
 	enqueue! = |tx, owner, message| {
-		ids = active!(SQLite.within(tx), owner) ? |_| Storage
-		for row in ids {
+		subscriptions = active!(SQLite.within(tx), owner) ? |_| Storage
+		for row in subscriptions {
 			id = Jobs.Id.parse("evt_${message}_${row.sid}") ? |_| Storage
 			_ = Jobs.enqueue!(tx, { id, stage: "notify", input: Json.to_str({ message, sid: row.sid }) }, Jobs.now!()) ? |_| Storage
 		}
@@ -52,15 +52,20 @@ Events :: [].{
 		event = job.id.to_str()
 		found : Try([Some({ sealed : Str, stamp : Str }), None], Sqlite.QueryError)
 		found = SQLite.query(delivery_sql).optional!(SQLite.pool(db), { sid, message })
-		status = match found {
+		target = match found {
 			Err(_) => return { next: Retry("storage"), writes: [] }
 			Ok(None) => return { next: Complete, writes: [] }
-			Ok(Some(row)) => callback!(Json.to_str({ sid, message, event, sealed: row.sealed, stamp: row.stamp })) ?? "transport"
+			Ok(Some(row)) => row
 		}
+		sealed = target.sealed
+		status = callback!(Json.to_str({ sid, message, event, sealed, stamp: target.stamp })) ?? "transport"
 		writes : List(Jobs.Write)
 		writes = [Exec(|tx| tx.execute!({ query: "INSERT INTO delivery_attempts(event,sid,status) VALUES(:event,:sid,:status)", params: { event, sid, status } }))]
 		if status == "410" {
-			return { next: Fail("gone"), writes: writes.append(Exec(|tx| tx.execute!({ query: "DELETE FROM subscriptions WHERE sid=:sid AND :status='410'", params: { sid, status } }))) }
+			# A renewal reuses the ID but always seals a new callback. A delayed
+			# response must only retire the version that received this event.
+			retire = Exec(|tx| tx.execute!({ query: "DELETE FROM subscriptions WHERE sid=:sid AND sealed=:sealed", params: { sid, sealed } }))
+			return { next: Fail("gone"), writes: writes.append(retire) }
 		}
 		{ next: classify(status), writes }
 	}
