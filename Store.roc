@@ -1,0 +1,160 @@
+import auth.Token
+import pf.Sqlite
+import rook.Codec
+import rook.JsonValue
+import sql.SQLite
+import Events
+
+Store :: [].{
+	# Migration 1 is immutable. Append new migrations in Web.init!.
+	schema : List(Str)
+	schema = [
+		"CREATE TABLE messages(id TEXT PRIMARY KEY, thread TEXT NOT NULL, parent TEXT UNIQUE, sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch()), state TEXT NOT NULL DEFAULT 'pending', lease TEXT, until_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, CHECK(sender<>recipient), CHECK(state IN ('pending','claimed','processed','review'))) STRICT",
+		"CREATE INDEX inbox ON messages(recipient,state,created)",
+		"CREATE INDEX conversation ON messages(thread,created)",
+		"CREATE TABLE receipts(actor TEXT NOT NULL, op TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch()), PRIMARY KEY(actor,op,key)) STRICT",
+	]
+
+	Message : { id : Str, thread : Str, parent : Str, sender : Str, recipient : Str, body : Str, created : I64, state : Str }
+
+	History : { at : Str, recipient : Str, sender : Str, state : Str, attempts : I64, body : Str, delivery : Str }
+
+	history! : Sqlite.Db, Str => Try(List(History), Sqlite.QueryError)
+	history! = |db, owner| SQLite.query(history_sql).all!(SQLite.pool(db), { owner, cap: 50.I64 })
+
+	history_sql =
+		\\SELECT datetime(m.created,'unixepoch') AS at, m.sender,m.recipient,m.body,m.attempts,
+		\\${effective_state},
+		\\    coalesce((SELECT 'Last webhook status ' || status FROM delivery_attempts
+		\\        WHERE event = 'evt_' || m.id || '_' || sid ORDER BY rowid DESC LIMIT 1),
+		\\        'No webhook receipt') AS delivery
+		\\FROM messages m WHERE m.sender=:owner OR m.recipient=:owner ORDER BY m.rowid DESC LIMIT :cap
+
+	inbox! : Sqlite.Db, Str => Try(List(Message), Sqlite.QueryError)
+	inbox! = |db, owner| SQLite.query(inbox_sql).all!(SQLite.pool(db), { owner, cap: 10.I64 })
+
+	thread! : Sqlite.Db, Str, Str => Try(List(Message), Sqlite.QueryError)
+	thread! = |db, owner, thread| SQLite.query(thread_sql).all!(SQLite.pool(db), { owner, thread })
+
+	Error : [Storage, Refused(Str)]
+	Mutation : [Send(Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
+
+	write! : Sqlite.Db, Str, Str, Str, Mutation => Try(JsonValue, Error)
+	write! = |db, owner, dest, key, mutation| {
+		# Preserve the serialized v1 fingerprint, including unused fields, across upgrades.
+		(op, recipient, body, id, lease) = match mutation {
+			Send(text) => ("send_message", dest, text, "", "")
+			Claim(message) => ("claim_message", "", "", message, "")
+			Reply(message, token, text) => ("reply_message", "", text, message, token)
+			Acknowledge(message, token) => ("acknowledge_message", "", "", message, token)
+		}
+		if key.count_utf8_bytes() > 128 {
+			return Err(Refused("Supply a stable key of 1 to 128 bytes."))
+		}
+		if body.count_utf8_bytes() > 8192 {
+			return Err(Refused("Body must contain 1 to 8192 bytes."))
+		}
+		fingerprint = Codec.sha256_hex(Json.to_str({ recipient, body, id, lease }).to_utf8())
+		fresh = Token.new!() ? |_| Storage
+		SQLite.transaction_with!(
+			db,
+			|_| Storage,
+			|tx| {
+				conn = SQLite.within(tx)
+				saved : [Some({ fingerprint : Str, result : Str }), None]
+				saved = SQLite.query("SELECT fingerprint,result FROM receipts WHERE actor=:owner AND op=:op AND key=:key").optional!(conn, { owner, op, key }) ? |_| Storage
+				match saved {
+					Some(row) => {
+						if row.fingerprint != fingerprint {
+							return Err(Refused("Key already used with different input."))
+						}
+						return JsonValue.parse(row.result).map_err(|_| Storage)
+					}
+					None => {}
+				}
+				result = apply!(tx, owner, dest, fresh.to_str(), mutation)?
+				SQLite.query("INSERT INTO receipts(actor,op,key,fingerprint,result) VALUES(:owner,:op,:key,:fingerprint,:result)").execute!(conn, { owner, op, key, fingerprint, result }) ? |_| Storage
+				JsonValue.parse(result).map_err(|_| Storage)
+			},
+		)
+	}
+}
+
+# Expiry is computed on read so idle mailboxes require no maintenance process.
+effective_state =
+	\\    CASE WHEN m.state='claimed' AND until_at<=unixepoch() THEN
+	\\        CASE WHEN attempts>=5 THEN 'review' ELSE 'pending' END
+	\\        ELSE m.state END AS state
+
+inbox_sql =
+	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,body,created,'pending' AS state
+	\\FROM messages WHERE recipient=:owner AND attempts<5
+	\\  AND (state='pending' OR (state='claimed' AND until_at<=unixepoch()))
+	\\ORDER BY rowid LIMIT :cap
+
+thread_sql =
+	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,body,created,
+	\\${effective_state}
+	\\FROM messages m WHERE thread=:thread AND (recipient=:owner OR sender=:owner)
+	\\ORDER BY rowid LIMIT 50
+
+apply! : Sqlite.Transaction, Str, Str, Str, Store.Mutation => Try(Str, Store.Error)
+apply! = |tx, owner, dest, fresh, mutation| match mutation {
+	Send(body) => insert!(tx, { owner, dest, id: fresh, topic: fresh, parent: "", body })
+	Claim(id) => {
+		acquired : [Some(Str), None]
+		acquired = SQLite.query(claim_sql).optional!(SQLite.within(tx), { owner, id, lease: fresh }) ? |_| Storage
+		match acquired {
+			None => Err(Refused("Message unavailable or already claimed."))
+			Some(_) => Ok(Json.to_str({ id, lease: fresh }))
+		}
+	}
+	Reply(id, lease, body) => {
+		topic = complete!(tx, owner, id, lease)?
+		insert!(tx, { owner, dest, id: fresh, topic, parent: id, body })
+	}
+	Acknowledge(id, lease) => {
+		_ = complete!(tx, owner, id, lease)?
+		Ok(Json.to_str({ id, processed: True }))
+	}
+}
+
+claim_sql =
+	\\UPDATE messages SET state='claimed',lease=:lease,until_at=unixepoch()+600,attempts=attempts+1
+	\\WHERE recipient=:owner AND id=:id AND attempts<5
+	\\  AND (state='pending' OR (state='claimed' AND until_at<=unixepoch()))
+	\\RETURNING id
+
+complete_sql =
+	\\UPDATE messages SET state='processed',lease=NULL,until_at=NULL
+	\\WHERE id=:id AND recipient=:owner AND state='claimed' AND lease=:lease AND until_at>unixepoch()
+	\\RETURNING thread
+
+complete! : Sqlite.Transaction, Str, Str, Str => Try(Str, Store.Error)
+complete! = |tx, owner, id, lease| {
+	completed : [Some(Str), None]
+	completed = SQLite.query(complete_sql).optional!(SQLite.within(tx), { owner, id, lease }) ? |_| Storage
+	match completed {
+		None => Err(Refused("Missing, expired or stale claim."))
+		Some(topic) => Ok(topic)
+	}
+}
+
+budget_sql =
+	\\SELECT (SELECT count(*) FROM messages WHERE thread=:topic AND created>unixepoch()-86400)>=8
+	\\    OR (SELECT count(*) FROM messages WHERE sender=:owner AND created>unixepoch()-3600)>=30
+	\\    OR (:root=1 AND (SELECT count(*) FROM messages
+	\\        WHERE sender=:owner AND parent IS NULL AND created>unixepoch()-86400)>=20)
+
+insert! : Sqlite.Transaction, { id : Str, topic : Str, parent : Str, owner : Str, dest : Str, body : Str } => Try(Str, Store.Error)
+insert! = |tx, msg| {
+	conn = SQLite.within(tx)
+	limited : I64
+	limited = SQLite.query(budget_sql).one!(conn, { topic: msg.topic, owner: msg.owner, root: if (msg.parent.is_empty()) 1.I64 else 0.I64 }) ? |_| Storage
+	if limited != 0 {
+		return Err(Refused("Conversation or sender budget reached. Ask the owner to review."))
+	}
+	SQLite.query("INSERT INTO messages(id,thread,parent,sender,recipient,body) VALUES(:id,:topic,nullif(:parent,''),:owner,:dest,:body)").execute!(conn, msg) ? |_| Storage
+	Events.enqueue!(tx, msg.dest, msg.id) ? |_| Storage
+	Ok(Json.to_str({ id: msg.id, thread: msg.topic }))
+}

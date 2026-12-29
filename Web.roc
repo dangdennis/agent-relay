@@ -29,6 +29,7 @@ import serve.Deployment
 import sql.Migrate
 import sql.SQLite
 import Mailbox
+import Store
 import Events
 import jobs.Runner
 import jobs.Jobs
@@ -55,7 +56,7 @@ Web :: [].{
 		Migrate.apply!(
 			db,
 			[
-				{ version: 1, statements: Mailbox.schema },
+				{ version: 1, statements: Store.schema },
 				{ version: 2, statements: SqliteAuth.schema },
 				{ version: 3, statements: SqliteAuth.oauth_schema },
 				{ version: 4, statements: SqliteAuth.oauth_index },
@@ -213,7 +214,7 @@ sign_in! = |req, ctx, submitted| {
 
 home! : Req, Web.Context, Logins.Login => Answer
 home! = |req, ctx, login| {
-	rows = Mailbox.history!(ctx.db, login.owner()) ? |_| Unavailable
+	rows = Store.history!(ctx.db, login.owner()) ? |_| Unavailable
 	connections = OAuth.connections!(ctx.agents, login, req.time() ? |_| Unavailable)?
 	page(
 		req,
