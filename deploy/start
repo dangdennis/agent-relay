@@ -6,5 +6,5 @@ if ! grep -q ' /data ' /proc/self/mountinfo || [ ! -w /data ]; then
     exit 1
 fi
 unset RELAY_LOCAL
-: "${WEBHOOK_ENCRYPTION_KEY:?Missing callback encryption key}"
+test -x /usr/local/bin/rook-webhook
 exec ./relay

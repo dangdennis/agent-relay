@@ -1,5 +1,5 @@
-import pf.Cmd
-import pf.Env
+import webhook.Destination
+import webhook.Webhook
 import pf.Sqlite
 import mcp.Mcp
 import jobs.Jobs
@@ -16,12 +16,9 @@ Events :: [].{
 		"CREATE TABLE delivery_attempts(event TEXT NOT NULL, sid TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch())) STRICT",
 	]
 
-	handle! : Sqlite.Db, Str, Bool, Mcp.Call => Res
-	handle! = |db, grant, read, call| {
-		if !read {
-			return Res.forbidden()
-		}
-		match subscription!(db, grant, call) {
+	handle! : Sqlite.Db, Str, Webhook, Mcp.EventRequest => Res
+	handle! = |db, grant, callback, call| {
+		match subscription!(db, grant, callback, call) {
 			Ok(value) => Mcp.event_result(call, value)
 			Err(Invalid) => Mcp.event_error(call, -32602, "Invalid event parameters", "invalid_params")
 			Err(Callback) => Mcp.event_error(call, -32015, "Callback verification failed", "challenge_failed")
@@ -44,8 +41,8 @@ Events :: [].{
 		Ok({})
 	}
 
-	step! : Sqlite.Db, Jobs.Job => Jobs.Step
-	step! = |db, job| {
+	step! : Sqlite.Db, Webhook, Jobs.Job => Jobs.Step
+	step! = |db, callback, job| {
 		details = JsonValue.parse(job.input) ?? Null
 		sid = string(details, "sid")
 		message = string(details, "message")
@@ -58,7 +55,17 @@ Events :: [].{
 			Ok(Some(row)) => row
 		}
 		sealed = target.sealed
-		status = callback!(Json.to_str({ sid, message, event, sealed, stamp: target.stamp })) ?? "transport"
+		payload : JsonValue
+		payload = Object([
+			("name", String(event_name)),
+			("timestamp", String(target.stamp)),
+			("eventId", String(event)),
+			("data", Object([("message_id", String(message))])),
+		])
+		status = match Destination.from_storage(sealed) {
+			Err(_) => "invalid_destination"
+			Ok(destination) => callback.deliver!({ subscription_id: sid, event_id: event, destination, payload }).map_ok(|code| code.to_str()) ?? "transport"
+		}
 		writes : List(Jobs.Write)
 		writes = [Exec(|tx| tx.execute!({ query: "INSERT INTO delivery_attempts(event,sid,status) VALUES(:event,:sid,:status)", params: { event, sid, status } }))]
 		if status == "410" {
@@ -101,13 +108,6 @@ expect classify("302") == Fail("callback rejected")
 string : JsonValue, Str -> Str
 string = |obj, name| (obj.get(name) ?? Null).as_str() ?? ""
 
-callback! : Str => Try(Str, [Callback])
-callback! = |input| {
-	key = Env.var_str!("WEBHOOK_ENCRYPTION_KEY") ? |_| Callback
-	out = Cmd.new_str("/usr/bin/python3").args_str(["-I", "webhook/callback.py"]).clear_envs().env_str("WEBHOOK_ENCRYPTION_KEY", key).env_str("CALLBACK_INPUT", input).with_timeout_millis(8000).exec_output!() ? |_| Callback
-	Ok(out.stdout_utf8)
-}
-
 event_name = "inbox.message_created"
 
 catalog : JsonValue
@@ -123,13 +123,13 @@ catalog = {
 	Object([("events", Array([event]))])
 }
 
-subscription! : Sqlite.Db, Str, Mcp.Call => Try(JsonValue, [Storage, Invalid, Callback])
-subscription! = |db, grant, call| {
+subscription! : Sqlite.Db, Str, Webhook, Mcp.EventRequest => Try(JsonValue, [Storage, Invalid, Callback])
+subscription! = |db, grant, callback, call| {
 	name = event_name
-	if call.tool() == "events/list" {
+	if call.method() == ListEvents {
 		return Ok(catalog)
 	}
-	params = call.arguments()
+	params = call.params()
 	delivery = params.get("delivery") ?? Null
 	url = string(delivery, "url")
 	args = params.get("arguments") ?? Object([])
@@ -138,7 +138,7 @@ subscription! = |db, grant, call| {
 	}
 	sid = Codec.sha256_hex(Json.to_str({ name, grant, url }).to_utf8())
 	conn = SQLite.pool(db)
-	if call.tool() == "events/unsubscribe" {
+	if call.method() == Unsubscribe {
 		SQLite.query("DELETE FROM subscriptions WHERE sid=:sid AND grant_id=:grant").execute!(conn, { sid, grant }) ? |_| Storage
 		return Ok(Object([]))
 	}
@@ -150,10 +150,11 @@ subscription! = |db, grant, call| {
 	current : [Some(Str), None]
 	current = SQLite.query("SELECT sealed FROM subscriptions WHERE sid=:sid AND grant_id=:grant AND expires>unixepoch()").optional!(conn, { sid, grant }) ? |_| Storage
 	previous = match current {
-		Some(value) => value
-		None => ""
+		Some(value) => Some(Destination.from_storage(value) ? |_| Storage)
+		None => None
 	}
-	sealed = callback!(Json.to_str({ sid, previous, verify: { url, secret } }))?
+	destination = callback.verify_and_seal!({ subscription_id: sid, previous, url, signing_secret: secret }) ? |_| Callback
+	sealed = destination.to_storage()
 	refresh : Str
 	refresh = SQLite.query(renew_sql).one!(conn, { sid, grant, sealed, seconds }) ? |_| Storage
 	Ok(Object([("id", String(sid)), ("refreshBefore", String(refresh)), ("cursor", Null), ("truncated", Bool(False))]))

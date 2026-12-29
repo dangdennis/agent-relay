@@ -24,6 +24,7 @@ with socket.socket() as sock:
 base = f"http://127.0.0.1:{port}"
 env = dict(
     RELAY_LOCAL="1",
+    ROOK_WEBHOOK_BIN=str(Path("tests/receiver.py").resolve()),
     ROOK_PORT=str(port),
     DOT_PASSWORD=secrets.token_hex(20),
     DUET_PASSWORD=secrets.token_hex(20),
@@ -393,7 +394,24 @@ def check_revocation(cid, creds, sub):
         assert db.execute("pragma integrity_check").fetchone() == ("ok",)
 
 
+def check_native_worker():
+    # Exercise the installed executable without sending traffic to a receiver.
+    for url in ["http://unsafe.example", "https://127.0.0.1", "https://user@unsafe.example"]:
+        verify = dict(url=url, secret="whsec_" + base64.b64encode(bytes(32)).decode())
+        result = subprocess.run(
+            [os.environ["ROOK_WEBHOOK_BIN"]],
+            env=dict(
+                CALLBACK_INPUT=json.dumps(dict(sid="test", verify=verify)),
+                WEBHOOK_ENCRYPTION_KEY=env["WEBHOOK_ENCRYPTION_KEY"],
+            ),
+            timeout=8,
+            capture_output=True,
+        )
+        assert result.returncode == 1 and not result.stdout and not result.stderr
+
+
 def run():
+    check_native_worker()
     binary = os.environ.get("RELAY_BIN", "build/relay")
     with running(os.environ.get("RELAY_PREVIOUS_BIN", binary), crash=True):
         cid, creds, dot, duet = check_access()
@@ -401,6 +419,11 @@ def run():
         send, msg = check_delivery(dot, sid)
     with running(binary):
         assert msg == call(dot, "send_message", **send)
+        write = authorize("dot", ("mail:write",))[1]["access_token"]
+        init = rpc(write, "initialize", {"protocolVersion": "2025-11-25"})
+        assert "events" not in init["result"]["capabilities"]
+        assert "error" in rpc(write, "events/list", {})
+        assert "error" in rpc(write, "events/subscribe", sub)
         check_subscriptions(duet, sub, sid)
         check_exchange(dot, duet, msg)
         check_settled_decision(dot, duet)
@@ -410,7 +433,7 @@ def run():
         check_logout()
         check_revocation(cid, creds, sub)
     print(
-        "PASS OAuth, scopes, signed events, restart, replay, leases, replies, review, budgets and revocation"
+        "PASS OAuth, scopes, event payloads, restart, replay, leases, replies, review, budgets and revocation"
     )
 
 

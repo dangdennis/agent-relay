@@ -1,6 +1,6 @@
 # Developer guide
 
-The relay runs on Linux x86-64. Install [mise](https://mise.jdx.dev/getting-started.html), Git, OpenSSL and the system Python cryptography package. On Debian or Ubuntu the host packages are `ca-certificates git openssl python3-cryptography`.
+The relay runs on Linux x86-64. Install [mise](https://mise.jdx.dev/getting-started.html), CA certificates and OpenSSL. The test suite also uses the Python 3 standard library. On Debian or Ubuntu install `ca-certificates openssl python3`.
 
 ## Start from a checkout
 
@@ -19,9 +19,9 @@ The local service listens on loopback. Hosted assistants need a [public HTTPS de
 
 ## How dependencies work
 
-- **mise** installs the checksum-pinned Roc nightly. Run `mise exec -- roc version` to check it. With mise activated in your shell you can use `roc` directly.
-- **Roc** resolves Rook core and the web platform from the package URLs in [main.roc](../main.roc), including transitive logging and HTTP dependencies. `roc deps main.roc` shows the complete graph. Roc caches packages by content hash.
-- **Rook 0.3.0** distributes auth, SQLite auth, jobs, server and SQL [as source](https://github.com/dangdennis/rook/blob/v0.3.0/docs/pages/packages.md). The relay also needs an MCP Events extension. `mise run setup` checks the exact Git revision, extracts those six libraries, points their core imports at the same release as the app and applies the [MCP patch](../patches/rook-mcp-events.patch). Re-run setup after changing dependency pins or the patch. Leave generated files in `build/` alone.
+- **mise** installs the checksum-pinned Roc nightly and native Rook webhook worker. Run `mise exec -- roc version` to check it. With mise activated in your shell you can use `roc` directly.
+- **Roc** resolves all Rook libraries and the web platform from the package URLs in [main.roc](../main.roc), including transitive logging and HTTP dependencies. `roc deps main.roc` shows the complete graph. Roc caches packages by content hash.
+- **Setup** runs `roc deps main.roc`. There is no generated library tree to maintain. Keep the worker and `rook-webhook` package versions together.
 - **Optional CLI** — `mise run rook` uses `roc install rook` for the [Rook developer tools](https://github.com/dangdennis/rook/tree/v0.3.0/tools). Try `mise exec -- roc run rook help`. Building or serving the relay needs only the packages above.
 
 This nightly's downloader can fail on networks requiring an HTTPS proxy. If needed, download the exact `HASH.tar.zst` from the failing URL with a proxy-aware client, then run `roc unbundle HASH.tar.zst` in `${XDG_CACHE_HOME:-$HOME/.cache}/roc/packages`. Keep the published filename so Roc verifies its hash. Repeat for missing transitive packages and re-run setup.
@@ -34,25 +34,24 @@ mise run check
 git diff --check
 ```
 
-`mise run check` runs the Docker builder’s checks locally. It checks formatting and types, runs Roc expectations, builds the binary, then exercises callback safety and the complete HTTP exchange with disposable logins and SQLite storage. Roc tests include imported local packages. The upstream tests for URL packages run separately in their own projects.
+`mise run check` runs the Docker builder’s checks locally. It checks formatting and types, runs Roc expectations, builds the binary, then exercises callback safety and the complete HTTP exchange with disposable logins and SQLite storage. Rook tests run upstream. The relay tests cover the contracts it uses.
 
 | Goal | Command |
 | --- | --- |
 | Type-check | `mise exec -- roc check main.roc` |
 | Test pure logic | `mise exec -- roc test main.roc` |
 | Build the relay | `mise run build` |
-| Test callback security | `/usr/bin/python3 -I tests/test_callback.py` |
-| Exercise the built binary | `/usr/bin/python3 -I tests/smoke.py` |
+| Exercise the built binary and native rejection checks | `mise exec -- sh -c 'ROOK_WEBHOOK_BIN="$(command -v rook-webhook)" /usr/bin/python3 -I tests/smoke.py'` |
 | Test upgrades | Save the old executable as `build/previous`, then run `RELAY_PREVIOUS_BIN=build/previous mise run check` |
 | Build the release image | `docker build -t agent-relay .` |
 
 Keep `--opt=dev` until the optimized backend passes the login round trip. The pinned nightly's speed build returned HTTP 400 during sign-in. Set `RELAY_TEST_LOG=1` for synthetic server logs.
 
-## Why Python is present
+## Webhook transport
 
-Roc owns the server and message lifecycle. The only Python in the running image is a short-lived [webhook helper](../webhook/callback.py) and its dependencies. The pinned platform lacks an AES-GCM API and a way to connect HTTPS to a validated IP while retaining the original TLS hostname. The helper handles those operations, signs callbacks and rejects unsafe destinations. It runs under `/usr/bin/python3 -I` and needs the system cryptography package. It encrypts callback credentials. Message bodies remain readable in SQLite.
+[Rook Webhook](https://github.com/dangdennis/rook/tree/rook-webhook-0.3.1/libraries/rook-webhook) uses a short-lived native process to verify a signed challenge, encrypt the destination and send signed events. Local development sets `ROOK_WEBHOOK_BIN` from mise. Production uses a fixed path in the image. Preserve the encryption key across restarts. Message bodies remain readable in SQLite.
 
-The remaining Python files are tests. They exercise the real binary over loopback, kill and restart it, inspect SQLite and replace only the outbound HTTPS call. No provider accounts are needed. Keep those tests separate from [consumer validation](platform-validation.md).
+Python runs only in tests. The smoke suite checks the native binary rejects unsafe destinations without logging credentials. For successful subscriptions and delivery races it substitutes an offline worker and inspects the event payload. Upstream tests cover cryptography, DNS policy, rotation and challenges. [Consumer validation](platform-validation.md) requires real clients.
 
 ## Where changes belong
 
@@ -64,8 +63,6 @@ The remaining Python files are tests. They exercise the real binary over loopbac
 | [Mailbox.roc](../Mailbox.roc) | MCP discovery, scope filtering, required arguments and conversion to typed mutations |
 | [Store.roc](../Store.roc) | Participant reads, leases, atomic writes, budgets and replay receipts |
 | [Events.roc](../Events.roc) | Subscription verification, expiry, enqueue, callback results and retry policy |
-| [webhook/callback.py](../webhook/callback.py) | Bounded subprocess for callback encryption, signing and HTTPS |
-| [patches/rook-mcp-events.patch](../patches/rook-mcp-events.patch) | MCP event dispatch and capability discovery in the pinned Rook library |
 
 ## Trace one exchange
 
