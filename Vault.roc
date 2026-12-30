@@ -1,7 +1,7 @@
 import pf.Aead
-import rook.Codec
 import pf.Random
 import pf.Sqlite
+import rook.Codec
 import sql.SQLite
 
 # Only the wrapped data key is stored on the volume. Rotation rewraps it
@@ -16,7 +16,7 @@ Vault :: { key : Aead.Key }.{
 		"INSERT INTO message_key VALUES(1,'new','')",
 	]
 
-	Keys : { current : Aead.Key, mode : Str, previous : [None, Some(Aead.Key)], bootstrap : Aead.Key }
+	Keys : [Bootstrap(Aead.Key), Dedicated({ current : Aead.Key, previous : [None, Some(Aead.Key)], bootstrap : Aead.Key })]
 
 	config : Str, Str, Str -> Try(Keys, [Invalid])
 	config = |webhook, current, previous| {
@@ -25,14 +25,14 @@ Vault :: { key : Aead.Key }.{
 			if !previous.is_empty() {
 				return Err(Invalid)
 			}
-			return Ok({ current: bootstrap, mode: "bootstrap", previous: None, bootstrap })
+			return Ok(Bootstrap(bootstrap))
 		}
 		active = Aead.Key.from_hex(current) ? |_| Invalid
 		if Codec.hex_decode(current) == Codec.hex_decode(webhook) {
 			return Err(Invalid)
 		}
 		old = if (previous.is_empty()) None else Some(Aead.Key.from_hex(previous) ? |_| Invalid)
-		Ok({ current: active, mode: "dedicated", previous: old, bootstrap })
+		Ok(Dedicated({ current: active, previous: old, bootstrap }))
 	}
 
 	open! : Sqlite.Db, Keys => Try(Vault, [Storage])
@@ -43,19 +43,16 @@ Vault :: { key : Aead.Key }.{
 			conn = SQLite.within(tx)
 			row : { mode : Str, wrapped : Str }
 			row = SQLite.query("SELECT mode,wrapped FROM message_key WHERE id=1").one!(conn, {}) ? |_| Storage
-			bytes = match row.mode {
-				"new" if row.wrapped.is_empty() => Random.bytes!(32) ? |_| Storage
-				"bootstrap" => {
-					original = unwrap!(keys.bootstrap, row.mode, row.wrapped)?
-					if keys.mode == "bootstrap" {
-						return from_bytes(original)
-					}
-					original
-				}
-				"dedicated" if keys.mode == "dedicated" => match unwrap!(keys.current, row.mode, row.wrapped) {
-					Ok(key) => return from_bytes(key)
-					Err(_) => match keys.previous {
-						Some(old) => unwrap!(old, row.mode, row.wrapped)?
+			# Matching keys are read-only. Only initialization and key changes
+			# rewrite the wrapped key. Never downgrade a dedicated vault.
+			bytes = match (row.mode, keys) {
+				("new", _) if row.wrapped.is_empty() => Random.bytes!(32) ? |_| Storage
+				("bootstrap", Bootstrap(key)) => return from_bytes(unwrap!(key, row)?)
+				("bootstrap", Dedicated(key)) => unwrap!(key.bootstrap, row)?
+				("dedicated", Dedicated(key)) => match unwrap!(key.current, row) {
+					Ok(original) => return from_bytes(original)
+					Err(_) => match key.previous {
+						Some(old) => unwrap!(old, row)?
 						None => return Err(Storage)
 					}
 				}
@@ -65,8 +62,12 @@ Vault :: { key : Aead.Key }.{
 			if row.mode == "new" {
 				migrate!(conn, vault)?
 			}
-			sealed = keys.current.seal!({ plaintext: bytes, associated_data: key_context(keys.mode) }) ? |_| Storage
-			SQLite.query("UPDATE message_key SET mode=:mode,wrapped=:wrapped WHERE id=1").execute!(conn, { mode: keys.mode, wrapped: sealed.to_base64() }) ? |_| Storage
+			(mode, wrapping_key) = match keys {
+				Bootstrap(key) => ("bootstrap", key)
+				Dedicated(key) => ("dedicated", key.current)
+			}
+			sealed = wrapping_key.seal!({ plaintext: bytes, associated_data: key_context(mode) }) ? |_| Storage
+			SQLite.query("UPDATE message_key SET mode=:mode,wrapped=:wrapped WHERE id=1").execute!(conn, { mode, wrapped: sealed.to_base64() }) ? |_| Storage
 			Ok(vault)
 		},
 	)
@@ -99,8 +100,8 @@ expect context({ id: "m", thread: "t", parent: "", sender: "dot", recipient: "du
 key_context : Str -> List(U8)
 key_context = |mode| "relay.key.v1/${mode}".to_utf8()
 
-unwrap! : Aead.Key, Str, Str => Try(List(U8), [Storage])
-unwrap! = |key, mode, wrapped| {
+unwrap! : Aead.Key, { mode : Str, wrapped : Str } => Try(List(U8), [Storage])
+unwrap! = |key, { mode, wrapped }| {
 	ciphertext = Aead.Ciphertext.from_base64(wrapped) ? |_| Storage
 	key.open!({ ciphertext, associated_data: key_context(mode) }).map_err(|_| Storage)
 }

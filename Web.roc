@@ -155,37 +155,34 @@ pages = [
 			Ok(Res.json({ ready: count > 0 }))
 		},
 	),
-	Route.get("/").handle(|i| with_login!(i.request, i.context, |login| home!(i.request, i.context, login))),
-	Route.get("/security").handle(|i| with_login!(i.request, i.context, |login| security_page!(i.request, i.context, login))),
-	Route.post("/security").handle(|i| with_login!(i.request, i.context, |login| control!(i.request, i.context, login))),
+	Route.get("/").handle(signed_in(home!)),
+	Route.get("/security").handle(signed_in(security_page!)),
+	Route.post("/security").handle(signed_in(control!)),
 	Route.get("/login").handle(|i| login_page(i.request, i.context, { status: 200, problem: "" })),
 	Route.post("/login").body(Body.form(SignIn.form)).handle(|i| sign_in!(i.request, i.context, i.body.read()?)),
-	Route.get("/oauth/authorize").handle(|i| with_login!(i.request, i.context, |login| consent_page!(i.request, i.context, login, ""))),
-	Route.post("/oauth/authorize").handle(|i| with_login!(i.request, i.context, |login| answer!(i.request, i.context, login))),
-	Route.post("/agents/disconnect").handle(
-		|i| with_login!(
-			i.request,
-			i.context,
-			|login| {
-				OAuth.disconnect!(i.context.agents, login, i.request.form()?.get("id") ?? "")?
-				Ok(Res.redirect("/"))
-			},
-		),
-	),
+	Route.get("/oauth/authorize").handle(signed_in(|req, ctx, login| consent_page!(req, ctx, login, ""))),
+	Route.post("/oauth/authorize").handle(signed_in(answer!)),
+	Route.post("/agents/disconnect").handle(signed_in(disconnect!)),
 ]
 
 Answer : Try(Res, Route.Errors([]))
 
 ## Run `next!` for a signed-in visitor. Send others to sign in and back here, so that a
 ## link from an agent survives it.
-with_login! : Req, Web.Context, (Logins.Login => Answer) => Answer
-with_login! = |req, ctx, next!| match login!(ctx, req) {
-	Ok(login) => next!(login)
+signed_in : (Req, Web.Context, Logins.Login => Answer) -> Route.Handler({ params : {}, request : Req, context : Web.Context }, Res, [])
+signed_in = |next!| |i| match login!(i.context, i.request) {
+	Ok(login) => next!(i.request, i.context, login)
 	Err(NotLoggedIn) => {
-		target = "/login?${Uri.build_query([("next", req.target())])}"
+		target = "/login?${Uri.build_query([("next", i.request.target())])}"
 		Ok(Res.redirect(LocalUrl.parse(target) ?? "/login").no_store())
 	}
 	Err(Unavailable) => Err(Unavailable)
+}
+
+disconnect! : Req, Web.Context, Logins.Login => Answer
+disconnect! = |req, ctx, login| {
+	OAuth.disconnect!(ctx.agents, login, req.form()?.get("id") ?? "")?
+	Ok(Res.redirect("/"))
 }
 
 page : Req, Web.Context, { title : Str, status : Status }, (Html -> List(Html)) -> Answer
@@ -270,13 +267,15 @@ security_page! = |req, ctx, login| {
 	conn = SQLite.pool(ctx.db)
 	policy = Security.policy!(conn) ? |_| Unavailable
 	events = Security.recent!(conn) ? |_| Unavailable
-	page(req, ctx, { title: "Relay security", status: 200 }, |csrf| Views.security(csrf, login.owner(), policy, events))
+	peer = Security.peer(login.owner()) ? |_| Unavailable
+	page(req, ctx, { title: "Relay security", status: 200 }, |csrf| Views.security(csrf, login.owner(), peer, policy, events))
 }
 
 control! : Req, Web.Context, Logins.Login => Answer
 control! = |req, ctx, login| {
 	actor = login.owner()
-	other = ctx.accounts.find_first(|check| check.name != actor) ? |_| Unavailable
+	peer = Security.peer(actor) ? |_| Unavailable
+	other = ctx.accounts.find_first(|check| check.name == peer) ? |_| Unavailable
 	form = req.form()?
 	submitted = { username: other.name, password: Password.new(form.get("password") ?? "") }
 	match SignIn.check!(SqliteAuth.throttle(ctx.db), ctx.rules, other.account, req, submitted)? {
@@ -287,10 +286,9 @@ control! = |req, ctx, login| {
 		}
 		Blocked(wait) => return Ok(Res.too_many_requests(wait))
 	}
-	action = form.get("action") ?? ""
-	match Security.change!(ctx.db, actor, action) {
-		Ok(_) if action == "revoke-all" => Ok(Res.redirect("/login").no_store())
-		Ok(_) => Ok(Res.redirect("/security").no_store())
+	match Security.change!(ctx.db, actor, form.get("action") ?? "") {
+		Ok(SessionsRevoked) => Ok(Res.redirect("/login").no_store())
+		Ok(PolicyChanged) => Ok(Res.redirect("/security").no_store())
 		Err(Invalid) => Ok(Res.bad_request("Choose a security action."))
 		Err(Storage) => Err(Unavailable)
 	}
