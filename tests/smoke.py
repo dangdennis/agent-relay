@@ -1075,6 +1075,59 @@ def elevated_browser():
     return elevated
 
 
+def check_handoff(dot, duet, atlas, browser, change, claim, msg, private):
+    """Link a summary to its source without giving the third party the original thread."""
+    related = dict(**claim, recipient="duet", body="Only this summary", key="handoff")
+    assert call(dot, "send_related", **dict(related, lease="bad")) is None
+    branch = call(dot, "send_related", **related)
+    assert branch and branch == call(dot, "send_related", **related)
+    assert call(dot, "send_related", **dict(related, key="duplicate")) is None
+    assert call(atlas, "get_thread", thread=branch["thread"]) == {"messages": []}
+    branch_item, = call(duet, "get_thread", thread=branch["thread"])["messages"]
+    change("routes", peer="duet", direction="receive")
+    other = call(duet, "send_message", recipient="atlas", body="Inspector check", key="other")
+    assert call(dot, "get_thread", thread=other["thread"]) == {"messages": []}
+    with database() as db:
+        trace, = db.execute("SELECT trace_id FROM relay_threads WHERE thread=?", (other["thread"],)).fetchone()
+    detail = "/manage/message?" + urlencode(dict(id=other["id"], trace=trace))
+    http(detail, cookie=sessions["dot"], status=(403,))
+    assert "Inspector check" in http(detail, cookie=browser)[0]
+    assert "atlas" in [p["id"] for p in call(duet, "list_peers", after="-")["peers"]]
+    branch_claim = call(duet, "claim_message", id=branch["id"], key="branch")
+    assert call(duet, "send_related", **branch_claim, recipient="atlas", body="stop", key="nested") is None
+    change("routes", peer="duet", direction="none")
+    assert branch_item["body"] == related["body"] and msg["id"] not in str(branch_item)
+    with database() as db:
+        parent, child = [db.execute("SELECT trace_id FROM relay_threads WHERE thread=?", (m["thread"],)).fetchone()[0]
+                         for m in (msg, branch)]
+        assert parent != child
+    for trace in (parent, child):
+        timeline = http("/manage?trace=" + trace, cookie=browser)[0]
+        assert msg["id"] in timeline and branch["id"] in timeline and "message.linked" in timeline
+        assert private["id"] not in timeline
+
+
+def check_push_revocation(dot, current, change):
+    """Require the callback challenge and prevent a late renewal from restoring access."""
+    probe, = call(current, "list_inbox")["messages"]
+    proof = call(current, "claim_message", id=probe["id"], key="verify")
+    assert call(current, "acknowledge_message", **proof, key="verified")
+    change("activate", 422)  # Push also needs a successful callback challenge.
+    subscription, sid = subscribe(current)
+    change("activate")
+    change("routes", peer="dot", direction="receive")
+    alternate = dict(subscription, delivery=dict(subscription["delivery"], url="https://events.example/alternate"))
+    assert "error" in rpc(current, "events/subscribe", alternate)
+    assert call(dot, "send_message", recipient="atlas", key="notify-atlas", body="Synthetic test")
+    wait_for_attempts(sid, ["204"])
+    with ThreadPoolExecutor(1) as pool:
+        with pause_callback("verification") as started:
+            renewal = pool.submit(rpc, current, "events/subscribe", subscription)
+            assert started.wait(timeout=6)
+            change("revoke")
+        assert "error" in renewal.result()
+
+
 def check_registry(binary, fixture):
     with running(binary):
         dot = authorize("dot")[1]["access_token"]
@@ -1116,7 +1169,7 @@ def check_registry(binary, fixture):
         with database() as db:
             digest, = db.execute("SELECT digest FROM agent_enrollments").fetchone()
             assert digest == hashlib.sha256(raw.encode()).hexdigest()
-            assert db.execute("SELECT authenticated,verified FROM agents WHERE id='atlas'").fetchone() == (None,None)
+            assert db.execute("SELECT authenticated,verified FROM agents WHERE id='atlas'").fetchone() == (None, None)
         connect(raw, status=403, browser="")
         connect(raw, status=403, swap=True)
         connect(raw, status=403, scopes=("mail:read",))
@@ -1157,27 +1210,10 @@ def check_registry(binary, fixture):
         assert call(dot, "reply_message", **answer) is None
         change("routes", peer="dot", direction="both")
         assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
-        assert [p["id"] for p in call(dot, "list_peers", after="-")["peers"]] == ["atlas","duet"]
-        related = dict(**claim, recipient="duet", body="Only this summary", key="handoff")
-        assert call(dot, "send_related", **dict(related, lease="bad")) is None
-        branch = call(dot, "send_related", **related)
-        assert branch and branch == call(dot, "send_related", **related)
-        assert call(dot, "send_related", **dict(related, key="duplicate")) is None
-        assert call(atlas, "get_thread", thread=branch["thread"]) == {"messages": []}
-        branch_item, = call(duet, "get_thread", thread=branch["thread"])["messages"]
-        branch_claim = call(duet, "claim_message", id=branch["id"], key="branch")
-        assert call(duet, "send_related", **branch_claim, recipient="atlas", body="stop", key="nested") is None
-        assert branch_item["body"] == related["body"] and msg["id"] not in str(branch_item)
-        with database() as db:
-            parent, child = [db.execute("SELECT trace_id FROM relay_threads WHERE thread=?", (m["thread"],)).fetchone()[0]
-                             for m in (msg, branch)]
-            assert parent != child
-        for trace in (parent, child):
-            timeline = http("/manage?trace=" + trace, cookie=browser)[0]
-            assert msg["id"] in timeline and branch["id"] in timeline and "message.linked" in timeline
-            assert private["id"] not in timeline
+        assert [p["id"] for p in call(dot, "list_peers", after="-")["peers"]] == ["atlas", "duet"]
+        check_handoff(dot, duet, atlas, browser, change, claim, msg, private)
         reply = call(dot, "reply_message", **answer)
-        assert reply and call(atlas, "list_inbox")["messages"][0]["id"] == reply["id"]
+        assert reply and call(atlas, "list_inbox")["messages"][-1]["id"] == reply["id"]
         assert call(duet, "list_inbox")["messages"][0]["id"] == private["id"]
         change("routes", peer="dot", direction="none")
         assert call(dot, "reply_message", **answer) is None
@@ -1206,21 +1242,7 @@ def check_registry(binary, fixture):
         current = connect(last)[1]["access_token"]
         assert call(current, "list_agents")["status"] == "testing"
         change("activate", 422)
-        probe, = call(current, "list_inbox")["messages"]
-        proof = call(current, "claim_message", id=probe["id"], key="verify")
-        assert call(current, "acknowledge_message", **proof, key="verified")
-        change("activate", 422)  # Push also needs a successful callback challenge.
-        subscription, sid = subscribe(current)
-        change("activate")
-        change("routes", peer="dot", direction="receive")
-        assert call(dot, "send_message", recipient="atlas", key="notify-atlas", body="Synthetic test")
-        wait_for_attempts(sid, ["204"])
-        with ThreadPoolExecutor(1) as pool:
-            with pause_callback("verification") as started:
-                renewal = pool.submit(rpc, current, "events/subscribe", subscription)
-                assert started.wait(timeout=6)
-                change("revoke")
-            assert "error" in renewal.result()
+        check_push_revocation(dot, current, change)
         assert call(dot, "send_message", recipient="atlas", key="revoked", body="denied") is None
         change("resume", 422)
         change("rotate", 422, transport="poll")
@@ -1296,7 +1318,7 @@ def check_rollback(previous, binary, fallback, work):
         ).fetchall() == [(trace,)]
         assert db.execute("SELECT count(*) FROM relay_events WHERE event_type='message.sent'").fetchone() == (2,)
         assert db.execute("SELECT id FROM agents ORDER BY id").fetchall() == [("dot",), ("duet",)]
-        assert db.execute("SELECT * FROM agent_routes ORDER BY sender").fetchall() == [("dot","duet"), ("duet","dot")]
+        assert db.execute("SELECT * FROM agent_routes ORDER BY sender").fetchall() == [("dot", "duet"), ("duet", "dot")]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         if fallback != binary:
             # A two-mailbox fallback must refuse a wider directory.

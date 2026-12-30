@@ -100,11 +100,11 @@ Store :: [].{
 		|tx| {
 			conn = SQLite.within(tx)
 			rows : List(Message)
-			rows = SQLite.query(inspect_sql).all!(conn, { owner, id, trace }) ? |_| Storage
+			rows = SQLite.query(inspect_sql).all!(conn, { id, trace }) ? |_| Storage
 			match decrypt!(vault, rows)?.first() {
 				Err(_) => Ok(None)
 				Ok(msg) => {
-					Audit.disclose!(conn, owner, "console", [msg.id])?
+					Audit.inspect!(conn, owner, msg.id)?
 					evidence : { delivery : Str, policy : Str }
 					evidence = SQLite.query(evidence_sql).one!(conn, { id: id }) ? |_| Storage
 					Ok(Some({ message: msg, delivery: evidence.delivery, policy: evidence.policy }))
@@ -214,7 +214,7 @@ evidence_sql =
 inspect_sql =
 	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,${visible_body},created,
 	\\${effective_state}
-	\\FROM messages m WHERE id=:id AND (sender=:owner OR recipient=:owner)
+	\\FROM messages m WHERE id=:id
 	\\AND thread=(SELECT thread FROM relay_threads WHERE trace_id=:trace)
 
 thread_sql =

@@ -109,7 +109,7 @@ Views :: [].{
 			Html.a([Attr.href("/")], [Html.text("Back to ${owner} mailbox")]),
 			alert(policy.dot != 0, "Dot is suspended."),
 			alert(policy.duet != 0, "Duet is suspended."),
-			alert(policy.read_only != 0, "Both mailboxes are read-only."),
+			alert(policy.read_only != 0, "All mailboxes are read-only."),
 			alert(policy.paused != 0, "Webhook delivery is paused."),
 			Html.p([], [Html.text("Suspension stops agent access and incoming notifications for one mailbox. Read-only mode blocks mailbox changes. Pause webhooks separately to stop delivery.")]),
 			Html.form(
@@ -121,7 +121,7 @@ Views :: [].{
 					Html.button([], [Html.text("Apply change")]),
 				],
 			),
-			Html.small([], [Html.text("Revoking all connections signs out both agents and every browser, including this one. Reconnect and subscribe again to restore delivery.")]),
+			Html.small([], [Html.text("Revoking all connections signs out every agent and browser, including this one. Reconnect and subscribe again to restore delivery.")]),
 			Html.h2([], [Html.text("Recent security activity")]),
 			Html.small([], [Html.text("Latest 20 events · Times in UTC")]),
 			Html.ul([], events.map(|event| Html.li([], [Html.text("${event.stamp} · ${event.actor} · ${event.action}")]))),
@@ -132,7 +132,7 @@ Views :: [].{
 	styles =
 		\\:root{font:16px/1.55 system-ui,sans-serif;color:#152f33;background:#f5f7f5;--ink:#113938;--green:#006f58;--edge:#d3dfda}
 		\\*{box-sizing:border-box}
-		\\body{margin:0}
+		\\body{margin:0}a{color:var(--green);text-underline-offset:3px}
 		\\main{max-width:48rem;margin:0 auto;padding:clamp(1rem,5vw,3rem)}
 		\\header{display:flex;align-items:center;gap:.65rem;font-weight:700;letter-spacing:-.04em;font-size:1.2rem;border-bottom:1px solid var(--edge);padding-bottom:1.35rem}
 		\\header:before{content:'⇄';font:700 1.45rem/2.1rem system-ui;text-align:center;background:var(--ink);color:#bdfdcd;width:2.1rem;border-radius:.5rem}

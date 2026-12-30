@@ -299,13 +299,21 @@ subscription! = |db, grant, callback, call| {
 # The same grant must authorize both sides of the network call.
 can_subscribe = "c.id=:grant AND c.transport='push' AND min(c.expires,c.access_expires)>unixepoch() AND c.paused=0 AND c.suspended=0 AND c.read_only=0"
 
+# Dynamic agents verify one destination during testing. Only the same
+# grant-bound destination can renew after activation. A different URL needs
+# another enrollment and probe. Keep existing clients' multi-subscription API.
+permitted_destination =
+	\\(c.owner IN ('dot','duet') OR
+	\\ (c.status='testing' AND NOT EXISTS(SELECT 1 FROM subscriptions s WHERE s.grant_id=c.id AND s.sid<>:sid AND s.expires>0)) OR
+	\\ EXISTS(SELECT 1 FROM subscriptions s WHERE s.grant_id=c.id AND s.sid=:sid AND s.expires>0))
+
 # Reserve new registrations before the challenge, without storing credentials.
 # An expiry of zero excludes pending rows from the console and delivery.
 # A renewal keeps its active destination until the replacement is verified.
 prepare_sql =
 	\\INSERT INTO subscriptions(sid,grant_id,sealed,expires)
 	\\SELECT :sid,c.id,hex(randomblob(16)),0 FROM agent_grants c
-	\\WHERE ${can_subscribe}
+	\\WHERE ${can_subscribe} AND ${permitted_destination}
 	\\ON CONFLICT(sid) DO UPDATE SET
 	\\  sealed=iif(subscriptions.expires>unixepoch(),subscriptions.sealed,excluded.sealed),
 	\\  expires=iif(subscriptions.expires>unixepoch(),subscriptions.expires,0)
@@ -320,7 +328,7 @@ renew_sql =
 	\\UPDATE subscriptions SET sealed=:sealed,expires=min(unixepoch()+:seconds,c.expires)
 	\\FROM agent_grants c
 	\\WHERE subscriptions.sid=:sid AND subscriptions.grant_id=:grant
-	\\  AND ${can_subscribe} AND subscriptions.sealed=:expected
+	\\  AND ${can_subscribe} AND ${permitted_destination} AND subscriptions.sealed=:expected
 	\\  AND (subscriptions.expires=0 OR subscriptions.expires>unixepoch())
 	\\RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch')
 
