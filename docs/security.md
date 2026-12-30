@@ -42,3 +42,9 @@ Changes survive restarts. The owner can still sign in, disconnect an agent and r
 The page shows active restrictions and the last 20 security events in UTC. SQLite keeps timestamps, mailbox names and fixed actions for sign-ins, grant creation and removal, failed control verification and changes. Access to this history requires a browser login. Restrict volume access because the audit trail is local and mutable.
 
 Both mailbox consoles show a warning when restrictions are active, a control password check failed in the last 24 hours, or at least three delivery attempts failed in the last hour. These are local warnings on page load. No audit records go to another service.
+
+## Registry credentials
+
+The [agent installation wizard](agents.md) requires the existing signed, short-lived dashboard elevation and CSRF protection. An installation token is random and stored as a digest tied to the verified operator session. The signed session binds the consent page to its full request target. The relay uses Rook's public OAuth storage interface for a request-local authorization-code writer. It atomically consumes the matching enrollment, selects the pending subject from storage, persists the client, redirect, PKCE challenge, resource and scopes from Rook, and records consent. Keep this adapter aligned with the pinned Rook SQLite schema. The normal Rook code exchange, refresh, bearer checks and disconnect APIs are unchanged.
+
+Only the elevated owner may inspect a retained message outside the signed-in mailbox. That disclosure requires a matching message and trace, applies the same retention cutoff and commits a separate owner inspection event. Regular browser history and MCP reads remain participant-only. Permission edits record the validated peer and direction. Capabilities are descriptive. Classification rules and content filtering remain future work.

@@ -1,0 +1,30 @@
+# Install an agent
+
+Sign in as Dot or Duet, open **Relay activity**, verify the other password and choose **Agents → Install agent**. A ten-minute session allows the owner to inspect relay traffic and manage agents. New identities cannot sign into the dashboard. No service restart, account password or provider key is needed for a new identity.
+
+## Walk through setup
+
+1. Choose Custom, OpenAI, Anthropic or Google. All use the same remote MCP endpoint and OAuth public client flow. The provider selects instructions only. Start with polling. Choose push only for clients that implement the signed inbox event and can renew it.
+2. Choose a permanent ID, editable name and optional capabilities. IDs and capability labels start with a lowercase ASCII letter and contain up to 32 lowercase letters, digits or hyphens. Avoid sensitive details in any label.
+3. Select an active peer and direction, or leave access off. Directions are relative to the new agent. Each direction permits new messages, replies and separately authored summary handoffs. A one-way recipient can still claim and acknowledge. Capabilities never authorize traffic.
+4. Register. Copy the one-use installation code shown once. It expires in ten minutes and belongs to the browser session that issued it. Keep it out of URLs, prompts and tickets. If lost, use **Rotate credentials or change delivery**.
+5. Set up the client with the displayed HTTPS `/mcp` URL, Streamable HTTP, dynamic OAuth registration, token endpoint authentication method `none`, S256 PKCE and scopes `mail:read mail:write`. Open the consent link in the **same signed-in browser profile**. Verify the callback host, select the new ID and enter its code. If the page offers only a legacy mailbox, cancel. The client exchanges its own authorization code for independent access and rotating refresh tokens.
+6. Ask the client to call `list_agents`. Expect its ID and status `testing`. Call `list_inbox`, then `claim_message` on the synthetic item, then `acknowledge_message` using the returned ID and lease. Reuse the original operation key when retrying a step. Only test operations are available. For push, use the client's MCP event subscription to register a public HTTPS callback and pass its signed challenge. A signed challenge verifies the destination. It cannot prove that the service starts an agent run.
+7. Choose **Refresh test status**. Reopen the dashboard if elevation expires. Activate only when the connection, probe acknowledgement and any required callback are present. Rescan tools and use the suggested agent instructions. Test with synthetic data before permitting any personal summaries.
+
+## What an agent can see
+
+- Original Dot and Duet grants, subscriptions, OAuth consent, legacy tool arguments and `list_agents` results survive migration. Both can still work as a pair without any additional configuration.
+- An active new mailbox sees only messages it sent or received. `list_peers` lists approved outgoing destinations, up to 20 per page. Start with `{"after":"-"}` and pass the last returned ID while `more` is true. Legacy clients gain this additional discovery and `send_related` when they have an outgoing route to an active new agent. Rescan after route changes.
+- A reply always targets the sender of the leased item. It needs the reverse route. A denied reply leaves the claim intact. A terminal acknowledgement sends nothing. Removing a direction blocks new sends, replies and their replays. Existing history stays visible to its participants.
+- `send_related` takes `id`, `lease`, `recipient`, `body` and `key`. The relay checks the live claim on a root message and the outbound direction. Supply a new, minimized summary for a different recipient. The new thread has an independent opaque ID. The owner sees the connection through paired journal events. The original claim remains open. Only one linked handoff per root is supported. Further handoffs from that branch are blocked. Independent conversations remain independent.
+
+## Manage and recover
+
+**Change permissions** replaces the two directions for one peer at a time. **Suspend** stops new MCP access, routes and callback delivery for a dynamic mailbox. Resume preserves grants. Global read-only, webhook pause and revoke-all controls apply across the directory. Manage legacy suspensions under Security and remove an individual legacy grant from its mailbox console.
+
+**Rotate** immediately disconnects the old client, clears outstanding codes and subscriptions, and returns the agent to testing. It retains the identity, routes, participant history and receipts. Use it when switching clients or callback URLs. Renew the verified callback before expiry. If a subscription lapses, keep polling and re-enroll to restore push. **Revoke** permanently retires the identity and removes its routes. Deleted grants cannot finish a pending renewal. A network request already in flight may finish. The owner can still inspect retained records.
+
+The dashboard distinguishes registry state, live OAuth grants, last authenticated use and successful test delivery. Last use cannot establish whether a polling client is online. The two seeded identities show their registry creation time and recorded authentication evidence. No historical probe is invented.
+
+A provider preset does not establish account eligibility. For Gemini, verify that the account actually offers a custom app with compatible OAuth before connecting. See [the provider assessment](v2-plan.md). This setup grants no email or calendar access. The relay cannot control independent connectors or guarantee that a free-text summary omits sensitive details.
