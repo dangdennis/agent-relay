@@ -174,16 +174,16 @@ expect notification("{\"sid\":\"s\",\"message\":42}") == Err(Invalid)
 
 active_sql =
 	\\SELECT s.sid,datetime(min(s.expires,c.expires),'unixepoch') AS expires
-	\\FROM subscriptions s JOIN rook_oauth_connections c ON s.grant_id=c.id
-	\\WHERE c.owner=:owner AND min(s.expires,c.expires)>:now
+	\\FROM subscriptions s JOIN agent_grants c ON s.grant_id=c.id
+	\\WHERE c.owner=:owner AND c.status='active' AND c.transport='push' AND min(s.expires,c.expires)>:now
 	\\ORDER BY expires
 
 # Recheck the grant and pending state after queueing, before calling the network.
 delivery_sql =
 	\\SELECT s.sealed,(c.paused OR c.suspended) AS deferred,strftime('%Y-%m-%dT%H:%M:%SZ',m.created,'unixepoch') AS stamp
-	\\FROM subscriptions s JOIN relay_grants c ON s.grant_id=c.id
+	\\FROM subscriptions s JOIN agent_grants c ON s.grant_id=c.id
 	\\JOIN messages m ON m.recipient=c.owner
-	\\WHERE s.sid=:sid AND m.id=:message AND m.state='pending'
+	\\WHERE s.sid=:sid AND m.id=:message AND m.state='pending' AND c.transport='push' AND c.status IN ('active','suspended')
 	\\  AND min(c.expires,s.expires)>unixepoch()
 
 outcome : Try(Webhook.Delivery, Webhook.Error) -> { status : Str, next : Jobs.Next }
@@ -297,14 +297,14 @@ subscription! = |db, grant, callback, call| {
 }
 
 # The same grant must authorize both sides of the network call.
-can_subscribe = "c.id=:grant AND c.expires>unixepoch() AND c.paused=0 AND c.suspended=0 AND c.read_only=0"
+can_subscribe = "c.id=:grant AND c.transport='push' AND min(c.expires,c.access_expires)>unixepoch() AND c.paused=0 AND c.suspended=0 AND c.read_only=0"
 
 # Reserve new registrations before the challenge, without storing credentials.
 # An expiry of zero excludes pending rows from the console and delivery.
 # A renewal keeps its active destination until the replacement is verified.
 prepare_sql =
 	\\INSERT INTO subscriptions(sid,grant_id,sealed,expires)
-	\\SELECT :sid,c.id,hex(randomblob(16)),0 FROM relay_grants c
+	\\SELECT :sid,c.id,hex(randomblob(16)),0 FROM agent_grants c
 	\\WHERE ${can_subscribe}
 	\\ON CONFLICT(sid) DO UPDATE SET
 	\\  sealed=iif(subscriptions.expires>unixepoch(),subscriptions.sealed,excluded.sealed),
@@ -318,7 +318,7 @@ cancel_sql = "DELETE FROM subscriptions WHERE sid=:sid AND grant_id=:grant AND e
 # Unsubscribe deletes the row, and a newer registration changes the token.
 renew_sql =
 	\\UPDATE subscriptions SET sealed=:sealed,expires=min(unixepoch()+:seconds,c.expires)
-	\\FROM relay_grants c
+	\\FROM agent_grants c
 	\\WHERE subscriptions.sid=:sid AND subscriptions.grant_id=:grant
 	\\  AND ${can_subscribe} AND subscriptions.sealed=:expected
 	\\  AND (subscriptions.expires=0 OR subscriptions.expires>unixepoch())

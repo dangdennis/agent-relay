@@ -33,7 +33,7 @@ Dashboard :: [].{
 					[],
 					[
 						Html.a([Attr.href("/manage")], [Html.strong([], [Html.text("⇄  Agent Relay")])]),
-						Html.nav([], [link("/", "Mailbox"), link("/security", "Security"), link("/manage?kind=problems", "Failures")]),
+						Html.nav([], [link("/manage/agents", "Agents"), link("/", "Mailbox"), link("/security", "Security"), link("/manage?kind=problems", "Failures")]),
 					],
 				),
 				Html.main(

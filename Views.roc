@@ -33,13 +33,29 @@ Views :: [].{
 			),
 		)
 		actions = [
-			Html.button([Attr.name("answer"), Attr.value("approve")], [Html.text("Connect")]),
+			Html.button([Attr.name("answer"), Attr.value("approve")], [Html.text("Connect ${owner}")]),
 			Html.button([Attr.name("answer"), Attr.value("deny")], [Html.text("Cancel")]),
 		]
 		[
 			Html.p([], [Html.text("You are signed in as ${owner}. Access goes to ${place}. Anyone can choose an agent's name, so continue only if you started this.")]),
 			Html.when(!problem.is_empty(), Html.p([Attr.role("alert")], [Html.text(problem)])),
 			Html.form([Attr.method("post")], [csrf].concat(choices).concat(actions)),
+			Html.details(
+				[],
+				[
+					Html.summary([], [Html.text("Connect a new agent with an installation code")]),
+					Html.form(
+						[Attr.method("post")],
+						[
+							csrf,
+							Html.fragment(choices),
+							Html.label([], [Html.text("New agent ID"), Html.input([Attr.name("agent"), Attr.autocomplete("off"), Attr.required])]),
+							Html.label([], [Html.text("One-use code"), Html.input([Attr.name("enrollment"), Attr.type_("password"), Attr.autocomplete("off"), Attr.required])]),
+							Html.button([Attr.name("answer"), Attr.value("enroll")], [Html.text("Connect new agent")]),
+						],
+					),
+				],
+			),
 		]
 	}
 

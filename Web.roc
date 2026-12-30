@@ -1,6 +1,7 @@
 # Adapted from Rook v0.3.0 examples/agents/Web.roc, UPL-1.0.
 import pf.Sqlite
 import rook.App
+import rook.Attr
 import rook.Body
 import rook.Csp
 import rook.Csrf
@@ -34,6 +35,10 @@ import Views
 import Activity
 import Dashboard
 import Security
+import Registry
+import AgentsPage
+import Enrollment
+import rook.Codec
 import Journal
 import RegistrySchema
 import Audit
@@ -52,6 +57,7 @@ Web :: [].{
 		accounts : List({ name : Str, account : SignIn.Account, auth : Auth }),
 		rules : SignIn.Rules,
 		agents : OAuth,
+		origin : Origin,
 		runner : Runner,
 		callback : Webhook,
 	}
@@ -77,12 +83,6 @@ Web :: [].{
 				{ version: 11, statements: RegistrySchema.schema },
 			],
 		) ? |_| Fail("cannot migrate ${file}")
-		# The two-mailbox fallback cannot safely serve a wider directory.
-		extra : I64
-		extra = SQLite.query("SELECT count(*) FROM agents WHERE id NOT IN ('dot','duet')").one!(SQLite.pool(db), {}) ? |_| Fail("cannot read registry")
-		if extra > 0 {
-			return Err(Fail("registry in use, start a registry-aware release"))
-		}
 		SQLite.query(Store.redact_sql).execute!(SQLite.pool(db), {}) ? |_| Fail("cannot apply message retention")
 		vault = Vault.open!(db, vault_keys) ? |_| Fail("cannot open message vault")
 		site = if local {
@@ -99,20 +99,11 @@ Web :: [].{
 			account_auth = Auth.local({ storage: SqliteAuth.storage(db), owner: name, account, session: site.session(), rules }) ? |_| Fail("an account has no name")
 			$accounts = $accounts.append({ name, account, auth: account_auth })
 		}
-		agents = OAuth.new({
-			origin,
-			endpoint: "/mcp",
-			scopes: [
-				{ scope: "mail:read", description: "Read your mailbox and history" },
-				{ scope: "mail:write", description: "Send, claim, reply and acknowledge as this mailbox" },
-			],
-			storage: SqliteAuth.oauth(db),
-			throttle: SqliteAuth.throttle(db),
-		}) ? |_| Fail("agents need an HTTPS origin")
+		agents = oauth(origin, db, SqliteAuth.oauth(db)) ? |_| Fail("agents need an HTTPS origin")
 		csrf = { ..Csrf.config(site.session()), exempt: OAuth.csrf_exempt.append("/mcp") }
 		schedules = [{ name: "retention", stage: "retention", every: Duration.minutes(15), input: "" }]
 		runner = Runner.start!({ ..Runner.defaults, every: Duration.seconds(15), schedules }) ? |_| Fail("job runner start failed")
-		Ok({ db, vault, site, csrf, accounts: $accounts, rules, agents, runner, callback })
+		Ok({ db, vault, site, csrf, origin, accounts: $accounts, rules, agents, runner, callback })
 	}
 
 	routes = Route.registry(
@@ -125,6 +116,18 @@ Web :: [].{
 	web = App.bind(routes)
 		|> App.with_layer(Layer.when(Deployment.layer(|ctx| ctx.site, On("/health")).then(Csrf.middleware(|ctx| ctx.csrf)), |req| req.path() != Runner.path))
 }
+
+oauth : Origin, Sqlite.Db, OAuth.Storage -> Try(OAuth, [InsecureOrigin])
+oauth = |origin, db, storage| OAuth.new({
+	origin,
+	endpoint: "/mcp",
+	scopes: [
+		{ scope: "mail:read", description: "Read your mailbox and history" },
+		{ scope: "mail:write", description: "Send, claim, reply and acknowledge as this mailbox" },
+	],
+	storage: storage,
+	throttle: SqliteAuth.throttle(db),
+})
 
 audit_auth : Layer(Web.Context, Web.Context)
 audit_auth = Layer.new(
@@ -157,9 +160,11 @@ pages = [
 	Route.get("/activity.css").handle(|_| Ok(Res.text(Dashboard.styles).with_content_type("text/css; charset=utf-8"))),
 	Route.get("/activity.js").handle(|_| Ok(Res.text(Dashboard.script).with_content_type("text/javascript; charset=utf-8"))),
 	Route.get("/manage").handle(signed_in(manage!)),
+	Route.get("/manage/agents").handle(signed_in(manage!)),
+	Route.post("/manage/agents").handle(signed_in(manage!)),
 	Route.get("/manage/events").handle(signed_in(manage!)),
 	Route.get("/manage/message").handle(signed_in(manage!)),
-	Route.get("/relay.css").handle(|_| Ok(Res.text(Views.styles).with_content_type("text/css; charset=utf-8"))),
+	Route.get("/relay.css").handle(|_| Ok(Res.text("${Views.styles}\n${AgentsPage.styles}").with_content_type("text/css; charset=utf-8"))),
 	Route.post("/logout").handle(
 		|i| {
 			for account in i.context.accounts {
@@ -219,7 +224,12 @@ page = |req, ctx, { title, status }, body| {
 	session = ctx.site.session()
 	(token, kept) = Csrf.token(req, Session.load(req, session), ctx.csrf) ? |_| Unavailable
 	document = Views.document(title, body(Csrf.hidden_input(token)))
-	Session.save(Html.document_response(document).with_status(status).no_store(), kept, session).map_err(|_| Unavailable)
+	bound = if req.path() == "/oauth/authorize" and req.method() == GET {
+		kept.insert("consent", Codec.sha256_hex(req.target().to_utf8()))
+	} else {
+		kept
+	}
+	Session.save(Html.document_response(document).with_status(status).no_store(), bound, session).map_err(|_| Unavailable)
 }
 
 login_page : Req, Web.Context, { status : Status, problem : Str } -> Answer
@@ -274,7 +284,8 @@ answer! = |req, ctx, login| match OAuth.consent!(ctx.agents, req) {
 	Err(_) => consent_page!(req, ctx, login, "")
 	Ok(consent) => {
 		fields = req.form_list()?
-		if !fields.contains(("answer", "approve")) {
+		enroll = fields.contains(("answer", "enroll"))
+		if !enroll and !fields.contains(("answer", "approve")) {
 			return Ok(OAuth.deny(ctx.agents, consent))
 		}
 		policy = Security.policy!(SQLite.pool(ctx.db)) ? |_| Unavailable
@@ -282,7 +293,26 @@ answer! = |req, ctx, login| match OAuth.consent!(ctx.agents, req) {
 			return Ok(Res.forbidden())
 		}
 		chosen = fields.keep_if(|(name, _)| name == "scope").keep_oks(|(_, value)| Scope.parse(value))
-		match OAuth.approve!(ctx.agents, consent, login, chosen, req) {
+		form = req.form()?
+		raw = form.get("enrollment") ?? ""
+		agent = form.get("agent") ?? ""
+		server = if enroll {
+			session = Session.load(req, ctx.site.session())
+			if session.get("consent") != Ok(Codec.sha256_hex(req.target().to_utf8())) or !chosen.contains("mail:read") or !chosen.contains("mail:write") or consent.scopes().len() != 2 {
+				return Ok(Res.forbidden())
+			}
+			proof = match Enrollment.check!(ctx.db, agent, raw, session_digest(req, ctx)) {
+				Ok(valid) => valid
+				Err(Invalid) => return Ok(Res.forbidden())
+				Err(Unavailable) => return Err(Unavailable)
+			}
+			oauth(ctx.origin, ctx.db, Enrollment.storage(ctx.db, proof)) ? |_| Unavailable
+		} else if !raw.is_empty() or !agent.is_empty() {
+			return Ok(Res.forbidden())
+		} else {
+			ctx.agents
+		}
+		match OAuth.approve!(server, consent, login, chosen, req) {
 			Ok(res) => Ok(res)
 			Err(NoScopes) => consent_page!(req, ctx, login, "Choose at least one permission, or cancel.")
 			Err(Unavailable) => Err(Unavailable)
@@ -349,6 +379,7 @@ manage! = |req, ctx, login| {
 		return page(req, ctx, { title: "Relay activity", status: 200 }, |csrf| Dashboard.unlock(csrf, peer))
 	}
 	match req.path() {
+		"/manage/agents" => directory!(req, ctx, login)
 		"/manage/events" => Activity.updates!(ctx.db, req).map_err(|_| Unavailable)
 		"/manage/message" => {
 			trace = req.query("trace") ?? ""
@@ -362,5 +393,33 @@ manage! = |req, ctx, login| {
 			data = Activity.load!(ctx.db, Activity.filters(req)) ? |_| Unavailable
 			Ok(Html.document_response(Dashboard.page(data)).no_store())
 		}
+	}
+}
+
+session_digest : Req, Web.Context -> Str
+session_digest = |req, ctx| Codec.sha256_hex((Session.load(req, ctx.site.session()).get("id") ?? "").to_utf8())
+
+directory! : Req, Web.Context, Logins.Login => Answer
+directory! = |req, ctx, login| {
+	selection = if req.method() == POST {
+		match Registry.change!(ctx.db, { actor: login.owner(), session: session_digest(req, ctx) }, req.form()?) {
+			Ok(change) if change.secret.is_empty() => return Ok(Res.redirect(LocalUrl.parse("/manage/agents?id=${change.id}") ?? "/manage/agents").no_store())
+			Ok(change) => change
+			Err(Invalid(reason)) => return page(req, ctx, { title: "Check agent settings", status: 422 }, |_| [Html.p([], [Html.text(reason)]), Html.a([Attr.href("/manage/agents")], [Html.text("Return to agents")])])
+			Err(Storage) => return Err(Unavailable)
+		}
+	} else {
+		{ id: req.query("id") ?? "", secret: "" }
+	}
+	agents = Registry.list!(ctx.db) ? |_| Unavailable
+	if !selection.id.is_empty() {
+		match agents.find_first(|a| a.id == selection.id) {
+			Err(_) => Ok(Res.not_found().no_store())
+			Ok(a) => page(req, ctx, { title: a.name, status: 200 }, |csrf| AgentsPage.detail(csrf, agents, a, ctx.origin.to_str(), selection.secret))
+		}
+	} else if req.query("install") == Ok("1") {
+		page(req, ctx, { title: "Install agent", status: 200 }, |csrf| AgentsPage.install(csrf, agents))
+	} else {
+		page(req, ctx, { title: "Agents", status: 200 }, |_| AgentsPage.index(agents))
 	}
 }

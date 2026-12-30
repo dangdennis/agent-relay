@@ -73,7 +73,7 @@ Store :: [].{
 			owner = actor.owner
 			conn = SQLite.within(tx)
 			active : I64
-			active = SQLite.query("SELECT count(*) FROM relay_grants WHERE id=:grant AND owner=:owner AND expires>unixepoch() AND suspended=0").one!(conn, actor) ? |_| Storage
+			active = SQLite.query("SELECT count(*) FROM agent_grants WHERE ${Security.live} AND status='active'").one!(conn, actor) ? |_| Storage
 			if active != 1 {
 				return Err(Refused("disabled", "Mailbox access disabled."))
 			}
@@ -141,6 +141,18 @@ Store :: [].{
 				conn = SQLite.within(tx)
 				if !Security.can_write!(tx, actor)? {
 					return Err(Refused("writes_disabled", "Mailbox write access disabled."))
+				}
+				match mutation {
+					Send(_) => allowed!(conn, owner, dest)?
+					Reply(_, _, _) => {
+						sender : [Some(Str), None]
+						sender = SQLite.query("SELECT sender FROM messages WHERE id=:id AND recipient=:owner").optional!(conn, { owner, id }) ? |_| Storage
+						match sender {
+							Some(original) => allowed!(conn, owner, original)?
+							None => return Err(Refused("lease", "Missing, expired or stale claim."))
+						}
+					}
+					_ => {}
 				}
 				saved : [Some({ fingerprint : Str, result : Str }), None]
 				saved = SQLite.query("SELECT fingerprint,result FROM receipts WHERE actor=:owner AND op=:op AND key=:key").optional!(conn, { owner, op, key }) ? |_| Storage
@@ -228,8 +240,8 @@ apply! = |tx, vault, owner, dest, fresh, mutation| match mutation {
 		}
 	}
 	Reply(id, lease, body) => {
-		thread = complete!(tx, owner, id, lease)?
-		insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread, parent: id }, body)
+		parent = complete!(tx, owner, id, lease)?
+		insert!(tx, vault, { sender: owner, recipient: parent.sender, id: fresh, thread: parent.thread, parent: id }, body)
 	}
 	Acknowledge(id, lease) => {
 		_ = complete!(tx, owner, id, lease)?
@@ -245,11 +257,11 @@ claim_sql =
 complete_sql =
 	\\UPDATE messages SET state='processed',processed_at=unixepoch(),lease=NULL,until_at=NULL
 	\\WHERE id=:id AND recipient=:owner AND state='claimed' AND lease=:lease AND until_at>unixepoch()
-	\\RETURNING thread
+	\\RETURNING thread,sender
 
-complete! : Sqlite.Transaction, Str, Str, Str => Try(Str, Store.Error)
+complete! : Sqlite.Transaction, Str, Str, Str => Try({ thread : Str, sender : Str }, Store.Error)
 complete! = |tx, owner, id, lease| {
-	completed : [Some(Str), None]
+	completed : [Some({ thread : Str, sender : Str }), None]
 	completed = SQLite.query(complete_sql).optional!(SQLite.within(tx), { owner, id, lease }) ? |_| Storage
 	match completed {
 		None => Err(Refused("lease", "Missing, expired or stale claim."))
@@ -289,4 +301,13 @@ decrypt! = |vault, rows| {
 		$result = $result.append({ ..row, body })
 	}
 	Ok($result)
+}
+
+allowed! : SQLite.Connection, Str, Str => Try({}, Store.Error)
+allowed! = |conn, sender, recipient| {
+	if Security.permitted!(conn, sender, recipient)? {
+		Ok({})
+	} else {
+		Err(Refused("recipient", "Recipient is not permitted."))
+	}
 }
