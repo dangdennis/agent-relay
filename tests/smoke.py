@@ -888,6 +888,57 @@ def wait_for_deferred_job(db):
     assert db.execute("SELECT count(*) FROM delivery_attempts").fetchone() == (0,)
 
 
+def check_dashboard(binary):
+    with running(binary):
+        dot = authorize("dot")[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        msg = call(dot, "send_message", recipient="duet", key="inspect", body="<b>private marker</b>")
+        assert call(duet, "list_inbox")
+        with database() as db:
+            trace = db.execute("SELECT trace_id FROM relay_threads").fetchone()[0]
+        detail = "/manage/message?" + urlencode(dict(id=msg["id"], trace=trace))
+        for path in ("/manage", "/manage/events", detail):
+            http(path, token=dot, status=(303,))
+        before, cookie = http("/manage", cookie=sessions["dot"])
+        assert "Open activity" in before and trace not in before
+        cookie = cookie or sessions["dot"]
+        http("/manage/events", cookie=cookie, status=(403,))
+        http(detail, cookie=cookie, status=(403,))
+        http("/security", dict(action="activity"), form=True, cookie=cookie, status=(403,))
+        _, elevated = http(
+            "/security", dict(action="activity", password=env["DUET_PASSWORD"], _csrf=csrf(before)),
+            form=True, cookie=cookie, status=(303,),
+        )
+        assert elevated
+        http("/manage/events", cookie=cookie, status=(403,))
+        page = http("/manage", cookie=elevated)[0]
+        assert "Message flow" in page and "message.sent" in page and "message.received" in page
+        assert trace in page and "private marker" not in page
+        first = http("/manage/events", cookie=elevated)[0]
+        assert re.fullmatch(r"event: activity\nid: (\d+)\nretry: 5000\ndata: \1\n\n", first)
+        cursor = re.search(r"id: (\d+)", first)[1]
+        headers = {"Last-Event-ID": cursor}
+        unchanged = http("/manage/events", cookie=elevated, headers=headers)[0]
+        assert unchanged == first.replace("event: activity", "event: heartbeat")
+        assert "Trace explorer" in http("/manage?trace=" + trace, cookie=elevated)[0]
+        assert "message.received" not in http("/manage?kind=sent", cookie=elevated)[0]
+        assert "No events match" in http("/manage?q=xxxxnomatch", cookie=elevated)[0]
+        assert "&lt;b&gt;private marker&lt;/b&gt;" in http(detail, cookie=elevated)[0]
+        http(detail + "x", cookie=elevated, status=(404,))
+        changed = http("/manage/events", cookie=elevated, headers=headers)[0]
+        assert changed.startswith("event: activity") and changed != first
+        with database() as db:
+            assert db.execute(
+                "SELECT count(*) FROM relay_events WHERE event_type='message.viewed' AND actor_kind='owner'"
+            ).fetchone() == (1,)
+            db.execute(
+                "UPDATE messages SET state='processed',processed_at=unixepoch('now','-30 days')"
+            )
+        assert "private marker" not in http(detail, cookie=elevated)[0]
+        control("duet", "revoke-all")
+        http("/manage/events", cookie=elevated, status=(303,))
+
+
 def check_traces(fixture):
     """Cross the HTTP and job boundaries and reconstruct a conversation from metadata alone."""
     with running(fixture, crash=True):
@@ -1055,6 +1106,8 @@ def check_rollback(previous, binary, fallback, work):
 def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
     previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
+    env["RELAY_DB"] = str(fixture.parent / "dashboard.sqlite3")
+    check_dashboard(binary)
     env["RELAY_DB"] = str(fixture.parent / "traces.sqlite3")
     check_traces(fixture)
     env["RELAY_DB"] = str(fixture.parent / "rollback.sqlite3")

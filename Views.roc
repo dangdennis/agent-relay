@@ -60,6 +60,7 @@ Views :: [].{
 
 	home : Html, List(Store.History), List(OAuth.Connection), List(Events.Subscription), Security.Alerts -> List(Html)
 	home = |csrf, rows, connections, subscriptions, alerts| [
+		Html.p([], [Html.a([Attr.href("/manage")], [Html.text("Relay activity and traces")])]),
 		alert(alerts.restricted != 0, "Relay restrictions are active."),
 		alert(alerts.failed_check != 0, "A security change failed password verification in the last 24 hours."),
 		alert(alerts.failed_delivery != 0, "At least three webhook attempts failed in the last hour. Check inboxes by polling."),
@@ -124,7 +125,7 @@ Views :: [].{
 		\\small{color:#526965;font-size:.84rem}
 		\\ul{padding:0;list-style:none}
 		\\li,main>form{padding:1.15rem;background:white;border:1px solid var(--edge);border-radius:.8rem;margin:.6rem 0}
-		\\li p{white-space:pre-wrap}
+		\\li p,.content{white-space:pre-wrap}
 		\\li form{display:flex;gap:1rem;align-items:center;justify-content:space-between;flex-wrap:wrap}
 		\\label{display:block;font-size:.95rem;font-weight:600;margin-bottom:1.15rem}
 		\\select,input:not([type=checkbox]){display:block;width:100%;padding:.7rem;border-radius:.42rem;border:1px solid #93aba2;font:inherit;margin-top:.35rem}

@@ -91,6 +91,24 @@ Store :: [].{
 		},
 	)
 
+	inspect! : Sqlite.Db, Vault, Str, Str, Str => Try([Some(Message), None], [Storage])
+	inspect! = |db, vault, owner, id, trace| SQLite.transaction_with!(
+		db,
+		|_| Storage,
+		|tx| {
+			conn = SQLite.within(tx)
+			rows : List(Message)
+			rows = SQLite.query(inspect_sql).all!(conn, { owner, id, trace }) ? |_| Storage
+			match decrypt!(vault, rows)?.first() {
+				Err(_) => Ok(None)
+				Ok(msg) => {
+					Audit.disclose!(conn, owner, "console", [msg.id])?
+					Ok(Some(msg))
+				}
+			}
+		},
+	)
+
 	Error : [Storage, Refused(Str)]
 	Mutation : [Send(Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
 
@@ -175,6 +193,12 @@ inbox_sql =
 	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,body,created,'pending' AS state
 	\\FROM messages WHERE ${claimable}
 	\\ORDER BY rowid LIMIT :cap
+
+inspect_sql =
+	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,${visible_body},created,
+	\\${effective_state}
+	\\FROM messages m WHERE id=:id AND (sender=:owner OR recipient=:owner)
+	\\AND thread=(SELECT thread FROM relay_threads WHERE trace_id=:trace)
 
 thread_sql =
 	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,${visible_body},created,
