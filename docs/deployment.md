@@ -2,6 +2,8 @@
 
 Use one Linux x86-64 service with one replica. Railway terminates HTTPS. The relay runs Rook Jobs and signed webhook delivery in the same executable. It needs no external database or model API key.
 
+The [planned passkey migration](identity-migration.md) keeps the current public origin and valid OAuth grants. Until the owner switch has been implemented and verified, the schema 11 release still needs both mailbox passwords.
+
 ## First deployment
 
 1. Connect the repository in Railway. Use the root Dockerfile and [railway.toml](../railway.toml). Generate a public domain. If the first build starts before configuration, the startup checks will prevent serving traffic.
@@ -74,7 +76,7 @@ Migration 9 starts with both agents enabled, writes allowed and webhooks running
 
 Follow the [activity guide](activity.md) for the new tables and dashboard. Keep a consistent pre-release volume snapshot and its matching keys. Verify available space for the journal, indexes and temporary WAL growth. Startup applies the schema and historical metadata together. No new deployment variables are required.
 
-Rook checks the entire applied migration history. A v9 application refuses a database with version 10. Never remove history entries to force a downgrade. For application regressions use a schema-aware fallback or a forward fix. The schema-only fallback is the v9 service with Journal.roc, its import and the version 10 entry in Web.init!. It preserves encrypted bodies, grants, receipts and policy controls. Database triggers still record transitions, but the fallback has no dashboard or application-level retrieval, replay and callback instrumentation. Return to the full build after repair. The [local rehearsal](development.md#rehearse-migration-10) checks both directions.
+Rook checks the entire applied migration history. A v9 application refuses a database with version 10. Never remove history entries to force a downgrade. For application regressions use a schema-aware fallback or a forward fix. The schema-only fallback is the v9 service with Journal.roc, its import and the version 10 entry in Web.init!. It preserves encrypted bodies, grants, receipts and policy controls. Database triggers still record transitions, but the fallback has no dashboard or application-level retrieval, replay and callback instrumentation. Return to the full build after repair. The [local rehearsal](development.md#rehearse-migration-10-on-the-migration-10-release) checks both directions.
 
 For a database-level incident, retain the newer volume, isolate the pre-upgrade snapshot and disable outbound traffic. Verify integrity, keys and revocations before use. A restored older snapshot omits subsequent writes and may revive access. Reconcile before resuming. Obtain owner approval for a destructive restore.
 

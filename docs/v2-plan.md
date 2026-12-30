@@ -1,10 +1,8 @@
-# Agent Relay v2 migration proposal
+# Agent Relay v2 migration plan
 
-Based on the [review of 4c6e0b8](v2-review.md). This is a proposal. No application code or database changes ship with this review. It updates the proposed order in [PLAN.md](../PLAN.md). Keep consumer validation as a separate release check.
+The [original review](v2-review.md) describes revision `4c6e0b8`. The released service now has activity and tracing in migration 10, the [registry and installation wizard](agents.md) in migration 11, and a server-rendered dashboard using self-hosted HTMX. Sections 1–3 below cover existing contracts and follow-up work. The [identity architecture](architecture.md) and [passkey migration procedure](identity-migration.md) govern the next release.
 
-**Implementation update** — Activity and the dashboard shipped together in migration 10. [Registry and installation](agents.md) use migration 11, including the existing Rook OAuth storage extension point for one-use consent. The numbers and proposed Rook changes below reflect the original plan.
-
-**First implementation change** — append migration 10 for relay events and message correlation. Instrument the existing seven tools and worker before expanding access. Keep the first rollout on two principals. That gives us evidence of regressions before introducing a registry.
+**Next change** — extend the previous-binary fixture to cover schema 11. Adopt existing client authorizations under a passkey-managed personal organization. Preserve Dot and Duet in place. Keep the owner sign-in change independent from new providers and durable tasks.
 
 ## Architecture and milestones
 
@@ -15,7 +13,7 @@ MCP /mcp     owner pages     later REST or A2A
     |             |                   |
     +---- authenticate and decode ----+
                       |
-          actor + command + target
+          organization + actor + command + target
                       |
      Security decision and participant checks
                       |
@@ -26,19 +24,20 @@ MCP /mcp     owner pages     later REST or A2A
         verified notification or sweep
 ```
 
-Keep Web responsible for HTTP and OAuth, Mailbox for MCP schemas, Security for policy, Store for messages, Events for notifications, Vault for encryption and Views for HTML. Add small Roc modules for audit, registry, owner queries and tasks as those features land. Return typed outcomes from domain code. Encode legacy results in the existing format and preserve receipt bytes. Never parse and reserialize old results during migration.
+Keep Web responsible for HTTP and OAuth, Mailbox for MCP schemas, Security for policy, Store for messages, Events for notifications, Vault for encryption and Views for HTML. Keep Audit, Registry and Activity responsible for their domain queries. Add owner and task modules as those changes land. Return typed outcomes from domain code. Encode legacy results in the existing format and preserve receipt bytes. Never parse and reserialize old results during migration.
 
-| Increment | Proposed storage | Release condition |
+| Increment | Storage and status | Evidence |
 | --- | --- | --- |
-| 0 · Baseline | No change | [Contract and upgrade checks](v2-review.md#baseline-evidence) pass |
-| 1 · Observe existing traffic | 10 · relay_events, message_context | Trace a two-way exchange, retry, denial and expiry without content leakage |
-| 2 · Owner dashboard | 11 · owner_sessions for elevated browser access | Session isolation, safe inspector and cursor resume pass |
-| 3 · Registry and installation | 12 · agents, agent_capabilities, agent_grants, agent_rules and a new effective grant view | Existing grants survive. A synthetic third client can only run a test exchange until activated |
-| 4 · Enforce policy | 13 · policy versions, limits, approvals and retention settings | Directed rules, revocation, privacy and loop tests pass before enabling general registration |
-| 5 · Interoperate | Reuse MCP. Add external ID mappings only with another binding | Gemini synthetic round trip on an eligible account or a precise blocker. Keep polling |
-| 6 · Durable tasks | 14 · tasks, task_updates and task receipts | Concurrent claims, recovery, cancellation and causal reconstruction pass. Enable A2A task methods only after this |
+| 0 · Baseline | Released schema 11 | Current binary, MCP contract and OAuth fixtures captured before upgrade |
+| 1 · Observe | Shipped in 10 · relay_events and message_context | Two-way trace, retry, denial and retention without content leakage |
+| 2 · Dashboard | Shipped with 10 and enhanced with HTMX | Owner isolation, inspector checks and live update recovery |
+| 3 · Registry | Shipped in 11 · agents, routes, capabilities, enrollment, probes and grant views | Third client isolated until activated. Original grants remain valid. |
+| 3A · Passkeys and connections | Next · additive organization, credential, challenge, recovery and policy records | [All six migration stages](identity-migration.md#staged-implementation) and [separate client checks](platform-validation.md#connection-migration-checks) |
+| 4 · Enforce policy | Proposed · policy versions, limits, approvals and retention settings | Directed rules, revocation, privacy and loop tests before widening access |
+| 5 · Interoperate | Reuse MCP. Add verified external mappings only when required. | Gemini synthetic round trip on an eligible account or a precise blocker. Keep polling. |
+| 6 · Durable tasks | Proposed · tasks, task_updates and task receipts | Concurrent claims, recovery, cancellation and causal reconstruction. Enable A2A task methods only after this. |
 
-Numbers after 10 are provisional. Append every migration in [Web.init!](../Web.roc). Keep one deployable, independently tested change per increment. Split schema support, recording and UI when useful. Keep incomplete capabilities hidden and denied.
+Append migrations in [Web.init!](../Web.roc). Determine the next free version from verified release history. Ship independently tested changes. Keep incomplete capabilities hidden and denied.
 
 ## 1. Record what crossed the relay
 
@@ -66,28 +65,28 @@ A refused transaction rolls back its events. Return a typed refusal and write a 
 
 ## 2. Owner dashboard
 
-Keep the existing mailbox console and emergency controls usable. Create an independent owner route group under `/manage`. Initially elevate a signed-in legacy operator with fresh verification of the other password, reusing the existing throttle. Issue a short-lived, revocable, opaque elevation bound to the current session. Store only its digest and expiry. Check both proofs on every read and action. Invalidate on logout, revoke-all and expiry. Never give this right to a new mailbox or OAuth grant. Keep the two credentials as bootstrap recovery until a separate owner login is tested. Require CSRF and fresh verification for sensitive actions.
+Today the owner opens `/manage` using a mailbox session and the other mailbox password. During increment 3A, move management to a passkey-authenticated human session. Open **My agents** by default. Keep emergency suspension available immediately. Require a fresh, single-use confirmation bound to the exact sensitive change. Remove the old elevation and mailbox credentials after [cutover](identity-migration.md#6-switch-and-verify).
 
-Build server-rendered responsive HTML with Rook, same-origin assets, keyboard controls and bounded keyset pagination. Use minimal JS for refresh and filtering. Label all views **Relay activity**. Use explicit states for no evidence, expired content, incomplete history and unavailable features.
+Build server-rendered responsive HTML with Rook, same-origin assets, keyboard controls and bounded keyset pagination. Keep self-hosted HTMX for navigation, refresh and filtering. Use a small same-origin script for WebAuthn. Label all views **Relay activity**. Use explicit states for no evidence, expired content, incomplete history and unavailable features.
 
 - Overview shows recently authenticated agents in a stated window, traffic, pending work, failures and denials. Separate configured, authenticated, recently seen and verified. A polling client has no dependable online indicator.
 - Graph shows directed sender → recipient counts with time and activity filters, plus an accessible table. Timeline searches typed metadata by ID, participant, type, outcome and UTC range. Avoid a full-text index of private content.
 - Trace view follows cause links across messages and tasks, with retry attempts grouped under their logical operation. Inspector shows envelope, state, delivery attempts and policy decisions. Reveal content only through a separate audited, no-store request with fresh authorization and retention checks. Render untrusted text escaped and inert.
 - Agents and approvals gain actions with increments 3–4. Failures separates abandoned claims, expired work, exhausted deliveries and pending retries. Require an explicit, audited requeue with eligibility checks. Never re-run an external action automatically from this screen.
 
-Use one cursor query for incremental polling and SSE. Add a typed stream response to Rook's authenticated Serve path with normal middleware, status and security headers intact. Use the existing platform source and stream limits. Send only an invalidation and sequence ID. Honor Last-Event-ID, page catch-up, heartbeat and close slow clients. Recheck elevation on each wake. If a cursor predates retained history, signal a full refresh. Fall back to bounded polling on proxy timeout and pause hidden tabs. Neither path should generate its own stream of agent activity.
+Keep the existing [SSE invalidations and polling fallback](activity.md). Recheck the live session and organization on every wake and fragment request. Honor the cursor, refresh after gaps, pause hidden tabs and avoid generating agent activity from dashboard refreshes.
 
 **Tests.** Deny MCP tokens and unprivileged sessions. Verify CSRF, revocation mid-stream, replay after reconnect without duplicates, stale cursor reset, ordering, disconnect cleanup, slow readers and polling parity. Check narrow screens, keyboard navigation, escaping and expired-body masking. Verify SSE buffering and cold starts on an approved staging host before relying on live updates.
 
 ## 3. Register without redeploying
 
-Use immutable agent IDs with mutable display name, provider label, adapter, transport mode, lifecycle status and separate timestamps for registration, authentication, verification and last use. Normalize declared capabilities and directed grants separately. Reuse OAuth connections for credential digests and subscriptions for sealed callback configuration. Provider presets supply instructions and supported options only. Custom MCP with polling is the default. Never branch on provider in Store or Security.
+Use the existing [wizard and probe flow](agents.md) with the following rules after the owner migration.
 
-1. Seed IDs `dot` and `duet` exactly. Preserve policy flags, original consent scopes, subscriptions, receipts and participant strings. Map active connections by their current owner and ID. Keep a legacy profile with the existing peer and explicit reciprocal rights. Unknown owners get no rights. Keep existing emergency controls effective in every new code path.
-2. Replace fixed peer lookup for new sends with directed authorization. In `Store.complete!`, fetch the original sender and thread from the recipient- and lease-guarded row inside the transaction. Validate the reverse route before inserting a reply. On refusal roll back completion. Keep the v1 reply fingerprint unchanged. Keep `list_agents` returning the legacy pair for old grants. Add opt-in, filtered, paginated peer discovery for new grants. Never choose a default peer among multiple candidates.
-3. Replace the hard-coded grant view at call sites with a new view joining status, global controls, grant binding and deadlines. Keep old flags authoritative for legacy suspension until all controls migrate together. Do not scan an ever-growing list of agent passwords in Web.login!. Use an owner-approved, one-use, expiring enrollment bound to a pending agent and verified OAuth consent. Rook's current approve! takes its subject from the login. Add a narrowly scoped delegated consent API in Rook with an explicit verified owner and server-selected subject. Bind the selection to the consent transaction, client, redirect, resource, scopes and policy version. Test stale codes, swapped sessions and failed exchanges.
-4. Dashboard wizard selects provider/custom, name, capabilities, delivery mode and grants. Generate the enrollment credential once, store its digest and show the exact HTTPS endpoint, OAuth configuration and client steps. Never put a secret in a URL, model prompt or log. For OAuth clients let the token exchange issue independent credentials. Rotate by issuing a replacement and revoking the old connection. Immediate revocation invalidates pending codes, grants, refresh paths, subscriptions and queued delivery eligibility. Check current status on authenticated reads, writes, replay and callback dispatch. Record already-started network requests separately.
-5. Start in test-only mode. Distinguish registration, first authenticated identity call, callback challenge, HTTP acceptance, retrieval and successful synthetic claim/acknowledgement. Test in an isolated probe inbox. Activation requires owner confirmation after verification. Retest after credential or destination changes. No actual calendar, email or health data in probes.
+1. Register one durable agent per independently authorized connection. One OpenAI connection can serve Dot, ChatGPT and Codex. One Anthropic connection can serve Claude and Duet. The same grant means the same mailbox, policy, budgets and receipts across sessions. A separate connection needs independent credentials. Never merge by vendor, account hint or name.
+2. Keep stable IDs, mutable display names, declared capabilities, directed grants, provider instructions and transport settings separate. Default to polling with no peers. Capabilities describe a connection and do not confer permissions.
+3. Bind a one-use installation to an organization, human session, selected agent and expiry. Resolve the approved subject through [Enrollment](../Enrollment.roc) and verify the consent request as part of code issuance. Retain Rook's token exchange, audience checks, PKCE and refresh protections. Keep secrets out of URLs, prompts and logs.
+4. Test new installations in an isolated probe inbox. Distinguish authentication, callback validation, HTTP acceptance, retrieval, claim and acknowledgement. Confirm activation with a passkey. Existing Dot and Duet authorizations skip re-enrollment. Preserve their original peer responses, route checks and subscription semantics.
+5. Separate grant disconnection, connection suspension and permanent revocation. Recheck status on reads, writes, replay and callback dispatch. Already-started network requests may finish. Test rotation on disposable grants. Do not rotate working clients during migration.
 
 Suggested client instruction template, with values rendered from the grant:
 
@@ -155,11 +154,11 @@ Use short immediate transactions with row predicates and affected-row checks. Re
 
 ## Release and recovery checklist
 
-1. Run pinned formatting, type checks, expectations, smoke, prior-binary upgrades and the container workflow. Exercise new migrations on empty, v6 and current v9 synthetic volumes with live and revoked grants, active subscriptions, old receipts, restricted policy, expired leases and redacted bodies. Keep the deployed v9 executable as a fixture before building v10.
+1. Run pinned formatting, type checks, expectations, smoke, prior-binary upgrades and the container workflow. Rehearse the [identity rollout](identity-migration.md#rehearsal-and-rollback) from a fresh volume and an actual schema 11 fixture. Save the deployed executable before changing the build.
 2. Test both upgrade and fallback with production-shaped synthetic data. Compare migration source, IDs, receipt bytes, thread decryption, policy, subscriptions, pending jobs and event counts. Inject interruption, low disk and lock contention. Confirm rollback never relaxes a policy or silently reactivates delivery.
 3. Before any authorized production rollout, verify the actual builder, free volume/WAL headroom, migration history, vault mode, key recovery and an isolated restore. Block outbound traffic before booting a restored copy. Check integrity and counts before startup cleanup. Confirm current revocations before reconnecting. Backups can revive grants and contain older content.
-4. **Get explicit approval before deploying, pushing to a production-linked branch or performing destructive migration work.** Arrange a short single-replica maintenance window, quiesce writes and delivery, take a fresh consistent volume snapshot and record the cutover point. Never copy the live main file alone. Do not change the current sleep policy without a demonstrated latency need.
+4. Confirm the release scope and authorization before pushing to a production-linked branch. Obtain explicit approval for any destructive migration. Arrange a short single-replica maintenance window, quiesce writes and delivery, take a fresh consistent volume snapshot and record the cutover point. Never copy the live main file alone. Do not change the current sleep policy without a demonstrated latency need.
 5. Deploy schema-aware code with new features disabled first. Verify health, a synthetic OAuth exchange, existing participant access, read-only/suspension, replay and callback evidence. Enable one feature at a time. Monitor denied requests, unexplained trace gaps, queue age, retry exhaustion, storage and latency. Compare against baseline before proceeding.
-6. On regression, disable the feature or roll forward with a tested build that knows **all** applied statements and preserves new restrictions. Never edit migration history. The old v9 image cannot start against v10. A pre-upgrade restore is a last resort requiring approval, separate recovery of post-snapshot writes and reconciliation of external effects before resuming.
+6. On regression, disable the feature or roll forward with a tested build that knows **all** applied statements and preserves new restrictions. Never edit migration history. A schema 11 image cannot run after a new migration commits. After owner activation, recovery builds must honor passkey-only mode. A pre-upgrade restore is a last resort requiring approval, separate recovery of post-snapshot writes and reconciliation of external effects before resuming.
 
-The first release can be accepted when the owner can trace a synthetic request from send through callback attempt, authenticated retrieval, claim, reply and final acknowledgement, with a denied request visible separately and no sensitive payload in telemetry. Later releases add owner management, third-agent isolation and durable delegation without changing that exchange.
+Accept the identity release only after [the connection checks](platform-validation.md#connection-migration-checks) pass for both original clients, the owner can manage the organization using a passkey, and mailbox passwords and old sessions no longer confer authority. Keep unresolved client checks visible and leave unattended provider validation separate.
