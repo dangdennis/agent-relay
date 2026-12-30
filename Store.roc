@@ -1,3 +1,4 @@
+import Vault
 import auth.Token
 import pf.Sqlite
 import rook.Codec
@@ -36,30 +37,42 @@ Store :: [].{
 
 	Message : { id : Str, thread : Str, parent : Str, sender : Str, recipient : Str, body : Str, created : I64, state : Str }
 
-	History : { at : Str, recipient : Str, sender : Str, state : Str, attempts : I64, body : Str, delivery : Str }
+	History : { id : Str, thread : Str, parent : Str, at : Str, recipient : Str, sender : Str, state : Str, attempts : I64, body : Str, delivery : Str }
 
-	history! : Sqlite.Db, Str => Try(List(History), Sqlite.QueryError)
-	history! = |db, owner| SQLite.query(history_sql).all!(SQLite.pool(db), { owner, cap: 50.I64 })
+	history! : Sqlite.Db, Vault, Str => Try(List(History), [Storage])
+	history! = |db, vault, owner| {
+		rows : List(History)
+		rows = SQLite.query(history_sql).all!(SQLite.pool(db), { owner, cap: 50.I64 }) ? |_| Storage
+		decrypt!(vault, rows)
+	}
 
 	history_sql =
-		\\SELECT datetime(m.created,'unixepoch') AS at, m.sender,m.recipient,${visible_body},m.attempts,
+		\\SELECT datetime(m.created,'unixepoch') AS at,m.id,m.thread,coalesce(m.parent,'') AS parent,m.sender,m.recipient,${visible_body},m.attempts,
 		\\${effective_state},
 		\\    coalesce((SELECT status FROM delivery_attempts
 		\\        WHERE event = 'evt_' || m.id || '_' || sid ORDER BY rowid DESC LIMIT 1),
 		\\        '') AS delivery
 		\\FROM messages m WHERE m.sender=:owner OR m.recipient=:owner ORDER BY m.rowid DESC LIMIT :cap
 
-	inbox! : Sqlite.Db, Str => Try(List(Message), Sqlite.QueryError)
-	inbox! = |db, owner| SQLite.query(inbox_sql).all!(SQLite.pool(db), { owner, cap: 10.I64 })
+	inbox! : Sqlite.Db, Vault, Str => Try(List(Message), [Storage])
+	inbox! = |db, vault, owner| {
+		rows : List(Message)
+		rows = SQLite.query(inbox_sql).all!(SQLite.pool(db), { owner, cap: 10.I64 }) ? |_| Storage
+		decrypt!(vault, rows)
+	}
 
-	thread! : Sqlite.Db, Str, Str => Try(List(Message), Sqlite.QueryError)
-	thread! = |db, owner, thread| SQLite.query(thread_sql).all!(SQLite.pool(db), { owner, thread })
+	thread! : Sqlite.Db, Vault, Str, Str => Try(List(Message), [Storage])
+	thread! = |db, vault, owner, thread| {
+		rows : List(Message)
+		rows = SQLite.query(thread_sql).all!(SQLite.pool(db), { owner, thread }) ? |_| Storage
+		decrypt!(vault, rows)
+	}
 
 	Error : [Storage, Refused(Str)]
 	Mutation : [Send(Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
 
-	write! : Sqlite.Db, Str, Str, Str, Mutation => Try(JsonValue, Error)
-	write! = |db, owner, dest, key, mutation| {
+	write! : Sqlite.Db, Vault, Str, Str, Str, Mutation => Try(JsonValue, Error)
+	write! = |db, vault, owner, dest, key, mutation| {
 		# Preserve the serialized v1 fingerprint, including unused fields, across upgrades.
 		(op, recipient, body, id, lease) = match mutation {
 			Send(text) => ("send_message", dest, text, "", "")
@@ -91,7 +104,7 @@ Store :: [].{
 					}
 					None => {}
 				}
-				result = apply!(tx, owner, dest, fresh.to_str(), mutation)?
+				result = apply!(tx, vault, owner, dest, fresh.to_str(), mutation)?
 				SQLite.query("INSERT INTO receipts(actor,op,key,fingerprint,result) VALUES(:owner,:op,:key,:fingerprint,:result)").execute!(conn, { owner, op, key, fingerprint, result }) ? |_| Storage
 				JsonValue.parse(result).map_err(|_| Storage)
 			},
@@ -138,9 +151,9 @@ thread_sql =
 	\\FROM messages m WHERE thread=:thread AND (recipient=:owner OR sender=:owner)
 	\\ORDER BY rowid LIMIT 50
 
-apply! : Sqlite.Transaction, Str, Str, Str, Store.Mutation => Try(Str, Store.Error)
-apply! = |tx, owner, dest, fresh, mutation| match mutation {
-	Send(body) => insert!(tx, { owner, dest, id: fresh, topic: fresh, parent: "", body })
+apply! : Sqlite.Transaction, Vault, Str, Str, Str, Store.Mutation => Try(Str, Store.Error)
+apply! = |tx, vault, owner, dest, fresh, mutation| match mutation {
+	Send(body) => insert!(tx, vault, { owner, dest, id: fresh, topic: fresh, parent: "", body })
 	Claim(id) => {
 		acquired : [Some(Str), None]
 		acquired = SQLite.query(claim_sql).optional!(SQLite.within(tx), { owner, id, lease: fresh }) ? |_| Storage
@@ -151,7 +164,7 @@ apply! = |tx, owner, dest, fresh, mutation| match mutation {
 	}
 	Reply(id, lease, body) => {
 		topic = complete!(tx, owner, id, lease)?
-		insert!(tx, { owner, dest, id: fresh, topic, parent: id, body })
+		insert!(tx, vault, { owner, dest, id: fresh, topic, parent: id, body })
 	}
 	Acknowledge(id, lease) => {
 		_ = complete!(tx, owner, id, lease)?
@@ -186,15 +199,29 @@ budget_sql =
 	\\    OR (:root=1 AND (SELECT count(*) FROM messages
 	\\        WHERE sender=:owner AND parent IS NULL AND created>unixepoch()-86400)>=20)
 
-insert! : Sqlite.Transaction, { id : Str, topic : Str, parent : Str, owner : Str, dest : Str, body : Str } => Try(Str, Store.Error)
-insert! = |tx, msg| {
+insert! : Sqlite.Transaction, Vault, { id : Str, topic : Str, parent : Str, owner : Str, dest : Str, body : Str } => Try(Str, Store.Error)
+insert! = |tx, vault, msg| {
 	conn = SQLite.within(tx)
 	limited : I64
 	limited = SQLite.query(budget_sql).one!(conn, { topic: msg.topic, owner: msg.owner, root: if (msg.parent.is_empty()) 1.I64 else 0.I64 }) ? |_| Storage
 	if limited != 0 {
 		return Err(Refused("Conversation or sender budget reached. Ask the owner to review."))
 	}
-	SQLite.query("INSERT INTO messages(id,thread,parent,sender,recipient,body) VALUES(:id,:topic,nullif(:parent,''),:owner,:dest,:body)").execute!(conn, msg) ? |_| Storage
+	sealed = vault.seal!({ id: msg.id, thread: msg.topic, parent: msg.parent, sender: msg.owner, recipient: msg.dest }, msg.body)?
+	SQLite.query("INSERT INTO messages(id,thread,parent,sender,recipient,body) VALUES(:id,:topic,nullif(:parent,''),:owner,:dest,:body)").execute!(conn, { ..msg, body: sealed }) ? |_| Storage
 	Events.enqueue!(tx, msg.dest, msg.id) ? |_| Storage
 	Ok(Json.to_str({ id: msg.id, thread: msg.topic }))
+}
+
+decrypt! = |vault, rows| {
+	var $result = []
+	for row in rows {
+		body = if row.body.is_empty() and row.state == "processed" {
+			""
+		} else {
+			Vault.read!(vault, { id: row.id, thread: row.thread, parent: row.parent, sender: row.sender, recipient: row.recipient }, row.body)?
+		}
+		$result = $result.append({ ..row, body })
+	}
+	Ok($result)
 }

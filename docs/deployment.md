@@ -16,6 +16,7 @@ Use one Linux x86-64 service with one replica. Railway terminates HTTPS. The rel
 | `PORT` | Railway service port, default 8080 |
 | `SECRET_KEY` | 32 random bytes as hex for session security |
 | `WEBHOOK_ENCRYPTION_KEY` | Independent 32 random bytes as hex for stored callbacks |
+| `MESSAGE_ENCRYPTION_KEY` | Independent 32 random bytes as hex to wrap the message data key |
 | `DOT_PASSWORD`, `DUET_PASSWORD` | Distinct random mailbox passwords, at least 20 bytes each |
 
 Keep secrets out of build arguments, logs and public issues. Never copy local credentials to production. Sign in as `dot` or `duet` on the relay's own login page. Disconnect compromised grants and invalidate affected sessions before rotating credentials. Changing a password alone leaves OAuth grants active. Preserve the callback key for backup recovery. Losing it requires clearing affected subscriptions and subscribing again.
@@ -56,3 +57,11 @@ Using the [Railway prices](https://docs.railway.com/pricing) reviewed during pla
 ## Container permissions
 
 Mount a dedicated volume at `/data`. The launcher starts as root to set ownership of the mount and existing SQLite files, then switches to UID and GID 10001 with no supplementary groups and no privilege escalation. The server and job runner run as that unprivileged user. On hosts that forbid root at startup, pre-provision the mount as 10001:10001 with mode 0700 and database files as 0600, then run with `--user 10001:10001`. Never mount an unrelated directory.
+
+## Message keys
+
+Generate an independent `MESSAGE_ENCRYPTION_KEY` with `openssl rand -hex 32`. Keep a recovery copy in a password manager before sealing it in Railway. Keep these values out of logs and source control.
+
+Migration 8 encrypts existing nonempty bodies in one transaction before serving traffic. Allow space for a larger database and WAL. When the dedicated key is absent on first use, the relay wraps a random message key under `WEBHOOK_ENCRYPTION_KEY` with a separate encryption context. Keep that secret unchanged until switching to a dedicated key. Set the dedicated key and restart to rewrap automatically. After that, removing it or providing the wrong key prevents startup. Check `SELECT mode FROM message_key` for `bootstrap` or `dedicated`.
+
+To rotate a dedicated wrapping key, supply its old value as `MESSAGE_ENCRYPTION_KEY_PREVIOUS` and the new value as `MESSAGE_ENCRYPTION_KEY` in one deployment. Verify a known thread, remove the previous variable, redeploy and verify again. Retain old keys securely for as long as matching snapshots exist. Restore an isolated copy with the keys active at snapshot time. Rewrapping leaves the data key unchanged. A compromise involving the data key requires re-encryption with a new data key.

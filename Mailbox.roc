@@ -1,3 +1,4 @@
+import Vault
 import Store
 import Events
 import jobs.Jobs
@@ -12,10 +13,10 @@ import webhook.Webhook
 Mailbox :: [].{
 
 	## The OAuth guard supplies identity and scopes for every request.
-	Access : { db : Sqlite.Db, owner : Str, grant : Str, callback : Webhook, scopes : List(Scope) }
+	Access : { db : Sqlite.Db, vault : Vault, owner : Str, grant : Str, callback : Webhook, scopes : List(Scope) }
 
 	serve! : Access, Req => Res
-	serve! = |{ db, owner, grant, callback, scopes }, req| {
+	serve! = |{ db, vault, owner, grant, callback, scopes }, req| {
 		read = scopes.contains("mail:read")
 		write = scopes.contains("mail:write")
 		allowed = definitions.keep_if(|spec| if (spec.read_only) read else write)
@@ -25,7 +26,7 @@ Mailbox :: [].{
 			Reply(res) => res
 			Event(event) => Events.handle!(db, grant, callback, event)
 			Call(call) => {
-				outcome = match perform!(db, owner, call, allowed) {
+				outcome = match perform!(db, vault, owner, call, allowed) {
 					Ok(value) => {
 						if call.tool() == "send_message" or call.tool() == "reply_message" {
 							Jobs.wake!()
@@ -73,8 +74,8 @@ tool = |{ name, description, fields, read_only }| {
 	{ name, title: name.replace_each("_", " "), description, input_schema, read_only }
 }
 
-perform! : Sqlite.Db, Str, Mcp.Call, List(Spec) => Try(JsonValue, Store.Error)
-perform! = |db, owner, call, allowed| {
+perform! : Sqlite.Db, Vault, Str, Mcp.Call, List(Spec) => Try(JsonValue, Store.Error)
+perform! = |db, vault, owner, call, allowed| {
 	op = call.tool()
 	spec = allowed.find_first(|t| t.name == op) ? |_| Refused("Unknown operation.")
 	field = |name| Mcp.text_argument(call, name) ?? ""
@@ -85,8 +86,8 @@ perform! = |db, owner, call, allowed| {
 	dest = peer(owner)?
 	mutation = match op {
 		"list_agents" => return Ok(Object([("self", String(owner)), ("peer", String(dest))]))
-		"list_inbox" => return messages(Store.inbox!(db, owner) ? |_| Storage)
-		"get_thread" => return messages(Store.thread!(db, owner, field("thread")) ? |_| Storage)
+		"list_inbox" => return messages(Store.inbox!(db, vault, owner) ? |_| Storage)
+		"get_thread" => return messages(Store.thread!(db, vault, owner, field("thread")) ? |_| Storage)
 		"send_message" if field("recipient") == dest => Send(field("body"))
 		"send_message" => return Err(Refused("Recipient is not permitted."))
 		"claim_message" => Claim(field("id"))
@@ -94,7 +95,7 @@ perform! = |db, owner, call, allowed| {
 		"acknowledge_message" => Acknowledge(field("id"), field("lease"))
 		_ => return Err(Refused("Unknown operation."))
 	}
-	Store.write!(db, owner, dest, field("key"), mutation)
+	Store.write!(db, vault, owner, dest, field("key"), mutation)
 }
 
 messages : List(Store.Message) -> Try(JsonValue, Store.Error)

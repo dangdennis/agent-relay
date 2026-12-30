@@ -563,8 +563,9 @@ def check_retention(previous, binary):
             (child["id"], root["id"], "", then + 60, 1, 1),
         ]
         assert db.execute(
-            "SELECT body,processed_at,redacted_at FROM messages WHERE id=?", (late["id"],)
-        ).fetchone() == ("Long wait", None, None)
+            "SELECT body NOT IN ('','Long wait'),processed_at,redacted_at FROM messages WHERE id=?",
+            (late["id"],),
+        ).fetchone() == (1, None, None)
         assert call(dot, "send_message", **send) == root
         assert call(duet, "claim_message", id=root["id"], key="claim") == claim
         assert call(duet, "reply_message", **reply) == child
@@ -583,9 +584,9 @@ def check_retention(previous, binary):
         check_live_retention(db, dot, duet, late)
         if legacy:
             assert db.execute(
-                "SELECT body,processed_at,retention_fallback_at>=unixepoch()-60,redacted_at "
+                "SELECT body NOT IN ('','Unknown completion'),processed_at,retention_fallback_at>=unixepoch()-60,redacted_at "
                 "FROM messages WHERE id='legacy'"
-            ).fetchone() == ("Unknown completion", None, 1, None)
+            ).fetchone() == (1, None, 1, None)
 
 
 def check_live_retention(db, dot, duet, late):
@@ -599,11 +600,14 @@ def check_live_retention(db, dot, duet, late):
     # Give the previous sweep a distinct timestamp even on fast test runs.
     earlier = db.execute("SELECT unixepoch()-600").fetchone()[0]
     db.execute("UPDATE messages SET redacted_at=? WHERE redacted_at IS NOT NULL", (earlier,))
-    db.executemany(
-        "INSERT INTO messages(id,thread,sender,recipient,body,state,created) "
-        "VALUES(?1,?1,'dot','duet','Still needed',?1,unixepoch('now','-60 days'))",
-        [("pending",), ("claimed",), ("review",)],
-    )
+    db.commit()
+    for state in ("pending", "claimed", "review"):
+        msg = call(dot, "send_message", recipient="duet", key=state, body="Still needed")
+        db.execute(
+            "UPDATE messages SET state=?,created=unixepoch('now','-60 days') WHERE id=?",
+            (state, msg["id"]),
+        )
+        db.commit()
     db.execute(
         "UPDATE messages SET processed_at=unixepoch('now','-30 days') WHERE id=?", (late["id"],)
     )
@@ -626,16 +630,87 @@ def check_live_retention(db, dot, duet, late):
         "SELECT body,redacted_at> ? FROM messages WHERE id=?", (earlier, late["id"])
     ).fetchone() == ("", 1)
     assert db.execute(
-        "SELECT body,redacted_at FROM messages WHERE state!='processed'"
-    ).fetchall() == [("Still needed", None)] * 4
+        "SELECT body NOT IN ('','Still needed'),redacted_at FROM messages WHERE state!='processed'"
+    ).fetchall() == [(1, None)] * 4
+    assert console("duet").count("Still needed") == 4
     assert db.execute(
         "SELECT count(*) FROM messages WHERE body='' AND redacted_at=?", (earlier,)
     ).fetchone() == (2,)
 
 
+def expect_start_failure(binary):
+    result = subprocess.run([str(Path(binary).resolve())], env=env, capture_output=True, timeout=10)
+    assert result.returncode != 0
+    for name, value in env.items():
+        if value and ("PASSWORD" in name or "KEY" in name):
+            assert value.encode() not in result.stderr + result.stdout
+
+
+def check_encryption(previous, binary):
+    request = dict(recipient="duet", key="original", body="Private fixture 🔒")
+    with running(previous, crash=True):
+        dot = authorize("dot")[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        root = call(dot, "send_message", **request)
+
+    # Interrupt the migration after the body writes but before the key commits.
+    with sqlite3.connect(env["RELAY_DB"]) as db:
+        if db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0] < 8:
+            db.execute(
+                "CREATE TRIGGER interrupt_migration AFTER UPDATE OF body ON messages "
+                "BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END"
+            )
+            db.commit()
+            expect_start_failure(binary)
+            assert db.execute("SELECT body FROM messages").fetchone() == (request["body"],)
+            assert db.execute("SELECT mode,wrapped FROM message_key").fetchone() == ("new", "")
+            db.execute("DROP TRIGGER interrupt_migration")
+
+    def read_key():
+        with sqlite3.connect(env["RELAY_DB"]) as db:
+            return db.execute("SELECT mode,wrapped FROM message_key").fetchone()
+
+    with running(binary):
+        assert read_key()[0] == "bootstrap"
+        assert call(duet, "list_inbox")["messages"][0]["body"] == request["body"]
+        assert call(dot, "send_message", **request) == root
+        other = call(dot, "send_message", **dict(request, key="duplicate-text"))
+        with sqlite3.connect(env["RELAY_DB"]) as db:
+            bodies = dict(db.execute("SELECT id,body FROM messages"))
+            assert len(set(bodies.values())) == 2
+            assert all(request["body"] not in text for text in bodies.values())
+            db.execute("UPDATE messages SET body=? WHERE id=?", (bodies[root["id"]], other["id"]))
+            db.commit()
+            assert call(duet, "get_thread", thread=other["thread"]) is None
+            db.execute("UPDATE messages SET body=? WHERE id=?", (bodies[other["id"]], other["id"]))
+
+    original = secrets.token_hex(32)
+    env["MESSAGE_ENCRYPTION_KEY"] = original
+    with running(binary):
+        mode, wrapped = read_key()
+        assert mode == "dedicated"
+        assert call(dot, "get_thread", thread=root["thread"])["messages"][0]["body"] == request["body"]
+
+    for invalid in ("", "not-a-valid-wrapping-key", env["WEBHOOK_ENCRYPTION_KEY"], secrets.token_hex(32)):
+        env["MESSAGE_ENCRYPTION_KEY"] = invalid
+        expect_start_failure(binary)
+        assert read_key() == (mode, wrapped)
+
+    env["MESSAGE_ENCRYPTION_KEY"] = secrets.token_hex(32)
+    env["MESSAGE_ENCRYPTION_KEY_PREVIOUS"] = original
+    with running(binary):
+        assert read_key()[1] != wrapped
+    del env["MESSAGE_ENCRYPTION_KEY_PREVIOUS"]
+    with running(binary), sqlite3.connect(env["RELAY_DB"]) as db:
+        assert dict(db.execute("SELECT id,body FROM messages")) == bodies
+        assert call(duet, "list_inbox")["messages"][0]["body"] == request["body"]
+
+
 def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
     previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
+    env["RELAY_DB"] = str(fixture.parent / "encryption.sqlite3")
+    check_encryption(previous, binary)
     env["RELAY_DB"] = str(fixture.parent / "retention.sqlite3")
     check_retention(previous, binary)
     env["RELAY_DB"] = str(fixture.parent / "relay.sqlite3")
@@ -668,7 +743,7 @@ def run(fixture):
         check_logout()
         check_revocation(cid, creds, sub)
     print(
-        "PASS retention, OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
+        "PASS encryption, retention, OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
     )
 
 

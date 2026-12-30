@@ -16,6 +16,12 @@ Each message has its own 30-day clock. Replying starts the clock for the parent.
 
 The relay retains message IDs, participants, thread links, timestamps, claim counts, processing state, delivery attempts and replay receipts. Receipts include the original request fingerprint and result, which can include a lease token. Use opaque operation keys. Never put personal details or message text in a key. Audit metadata and receipts have no automatic expiry.
 
-SQLite stores readable text until cleanup. Storage pages, write-ahead logs, backups and clients can retain older copies. Restrict volume and backup access and set a separate backup expiry policy. See [deployment and recovery](deployment.md#message-retention) for sleep and upgrade behavior.
+Pre-upgrade storage pages, write-ahead logs, backups and clients can retain older copies. Restrict volume and backup access and set a separate backup expiry policy. See [deployment and recovery](deployment.md#message-retention) for sleep and upgrade behavior.
 
 Use synthetic data until recovery and account tests pass. The proposed 90-day limits for unresolved work, audit and deduplication remain future work. Any receipt expiry needs a policy for late retries first.
+
+## Encrypted message bodies
+
+The linked Rook platform uses AES-256-GCM with a fresh nonce for each body. Associated data binds the message ID, thread, parent, sender and recipient. A random data key encrypts the bodies. SQLite holds only a wrapped copy of that key. Authentication failures fail the read. The console and MCP decrypt for authorized participants.
+
+This protects a copied database when the wrapping secret stays private. The running server and receiving provider see plaintext. Metadata, operation keys and replay fingerprints remain visible. Predictable text may be guessable from fingerprints. Treat backups made before migration 8 and residual SQLite pages as sensitive. See [key recovery and rotation](deployment.md#message-keys).
