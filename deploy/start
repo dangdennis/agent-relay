@@ -6,4 +6,20 @@ if ! grep -q ' /data ' /proc/self/mountinfo || [ ! -w /data ]; then
     exit 1
 fi
 unset RELAY_LOCAL
-exec ./relay
+# Railway attaches the volume at runtime. Migrate only our own SQLite files.
+if [ "$(id -u)" = 0 ]; then
+    for file in /data/relay.sqlite3 /data/relay.sqlite3-wal /data/relay.sqlite3-shm /data/relay.sqlite3-journal; do
+        if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+            echo 'Unexpected SQLite file type.' >&2
+            exit 1
+        fi
+        if [ -f "$file" ]; then
+            chown --no-dereference relay:relay "$file"
+            chmod 600 "$file"
+        fi
+    done
+    chown relay:relay /data
+    chmod 700 /data
+    exec setpriv --reuid=relay --regid=relay --clear-groups --no-new-privs -- ./relay
+fi
+exec setpriv --no-new-privs -- ./relay

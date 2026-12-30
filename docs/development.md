@@ -81,3 +81,18 @@ The final write checks the grant and the original token or encrypted destination
 Completion sets `processed_at` in the reply or acknowledgement transaction. Legacy rows with no reliable completion record use `retention_fallback_at` for the upgrade time and leave `processed_at` null. Reads and cleanup share a 30-day cutoff measured in UTC. Cleanup sets `body` to an empty string and stamps `redacted_at` once. All timestamps are Unix seconds. Keep the message row, receipt fingerprints and results intact. The [upgrade test](#edit-and-verify) exercises startup cleanup and wakes the recurring job on disposable data.
 
 After an ambiguous timeout, retry with identical inputs and the original key. Keys are scoped by mailbox and operation. Replaying a claim returns its original lease even if expired. A receipt cannot deduplicate actions in external tools. See [security](security.md), [target architecture](architecture.md) and [consumer validation](platform-validation.md) before expanding the protocol.
+
+## Continuous integration
+
+The `Relay checks` GitHub Actions job runs mise setup and checks on pull requests and pushes to main. It uses a read-only token, pinned actions and cached tool and package downloads. Keep the job name stable for the required branch check. Update the mise version and checksum in the workflow and Dockerfile together.
+
+## Protect main
+
+The workflow runs independently of branch protection. A repository admin can import [the ruleset](../.github/main.ruleset.json) in Settings → Rules → Rulesets → New ruleset → Import, or run this once from the checkout with an authenticated GitHub CLI.
+
+```sh
+gh api --method POST "repos/{owner}/{repo}/rulesets" --input .github/main.ruleset.json
+gh api "repos/{owner}/{repo}/rules/branches/main" --jq '.[].type'
+```
+
+Check existing rules first to avoid duplicates. The policy requires an up-to-date pull request, resolved review threads and the GitHub Actions check. It blocks deletion and force pushes. The approval count is zero to support a single maintainer. Teams can require independent approval. Enable secret scanning and push protection under the repository's code security settings.

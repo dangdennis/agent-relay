@@ -14,10 +14,11 @@ COPY tests/ tests/
 RUN mise run check
 
 FROM debian:bookworm-slim
+RUN groupadd --gid 10001 relay && useradd --uid 10001 --gid relay --no-create-home --shell /usr/sbin/nologin relay
 WORKDIR /app
-COPY --from=builder /src/build/relay ./
+COPY --chmod=0555 --from=builder /src/build/relay ./
 COPY --from=builder /src/licenses/ ./licenses/
 COPY LICENSE ./licenses/UPL
-COPY deploy/start ./start
+COPY --chmod=0555 deploy/start ./start
 EXPOSE 8080
 CMD ["./start"]

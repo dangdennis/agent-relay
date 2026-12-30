@@ -52,3 +52,7 @@ Restore a snapshot into an isolated service with outbound network access blocked
 ## Cost estimate
 
 Using the [Railway prices](https://docs.railway.com/pricing) reviewed during planning, 128 MiB RAM, 0.01 vCPU, 1 GB disk and 1 GB egress cost roughly $1.65 per month before backups, plan minimums and other services. Budget around $5 on a dedicated Hobby plan. Check current rates and actual usage.
+
+## Container permissions
+
+Mount a dedicated volume at `/data`. The launcher starts as root to set ownership of the mount and existing SQLite files, then switches to UID and GID 10001 with no supplementary groups and no privilege escalation. The server and job runner run as that unprivileged user. On hosts that forbid root at startup, pre-provision the mount as 10001:10001 with mode 0700 and database files as 0600, then run with `--user 10001:10001`. Never mount an unrelated directory.
