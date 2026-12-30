@@ -5,4 +5,5 @@
 !mise.toml
 !deploy/
 !tests/
+!assets/
 **/__pycache__

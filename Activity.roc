@@ -10,7 +10,8 @@ Activity :: [].{
 	Entry : { seq : I64, at : Str, event_id : Str, trace : Str, parent : Str, message : Str, actor : Str, recipient : Str, kind : Str, operation : Str, outcome : Str, reason : Str, source : Str }
 	Summary : { active : I64, sent : I64, failed : I64, denied : I64 }
 	Link : { sender : Str, recipient : Str, total : I64 }
-	Page : { filters : Filters, summary : Summary, edges : List(Link), rows : List(Entry), latest : I64, more : Bool }
+	Bin : { stamp : Str, finish : Str, total : I64, peak : I64, volume : I64, height : I64 }
+	Page : { filters : Filters, bins : List(Bin), summary : Summary, edges : List(Link), rows : List(Entry), latest : I64, more : Bool }
 
 	windows = [("hour", "Last hour"), ("day", "Last 24 hours"), ("week", "Last 7 days"), ("all", "All time")]
 	kinds = [("all", "All activity"), ("sent", "Messages sent"), ("received", "Inbox retrievals"), ("delivery", "Webhooks"), ("problems", "Failures & denials"), ("access", "Access & policy")]
@@ -53,12 +54,14 @@ Activity :: [].{
 				conn,
 				{ since: since },
 			)?
+			bins : List(Bin)
+			bins = SQLite.query(histogram_sql).all!(conn, { since: since })?
 			edges : List(Link)
 			edges = SQLite.query(link_sql).all!(conn, { since, kind: selected.kind })?
 			rows : List(Entry)
 			rows = SQLite.query(timeline_sql).all!(conn, { since, kind: selected.kind, search: selected.search, trace: selected.trace, cursor: selected.cursor })?
 			latest = latest!(conn)?
-			Ok({ summary, filters: selected, edges, latest, rows: rows.take_first(30), more: rows.len() > 30 })
+			Ok({ summary, bins, filters: selected, edges, latest, rows: rows.take_first(30), more: rows.len() > 30 })
 		},
 	)
 
@@ -123,3 +126,15 @@ timeline_sql =
 	\\   OR instr(lower(recipient),lower(:search))>0 OR instr(trace_id,:search)>0 OR instr(message_id,:search)>0
 	\\   OR instr(event_id,:search)>0 OR instr(operation,:search)>0 OR instr(outcome,:search)>0)
 	\\ORDER BY created DESC,seq DESC LIMIT 31
+
+# Equal UTC intervals across the same time window as the summary.
+# Index range counts include quiet intervals, even on an empty relay.
+histogram_sql =
+	\\WITH RECURSIVE ticks(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ticks WHERE i<35),
+	\\ bounds AS (SELECT CASE WHEN :since=0 THEN min(coalesce((SELECT min(created) FROM relay_events),unixepoch()),unixepoch()-35)
+	\\   ELSE :since END AS start, unixepoch()+1 AS stop),
+	\\ intervals AS (SELECT i,start+i*(stop-start)/36 AS lo,start+(i+1)*(stop-start)/36 AS hi FROM ticks CROSS JOIN bounds),
+	\\ bins AS (SELECT i,lo,hi,(SELECT count(*) FROM relay_events WHERE created>=lo AND created<hi) AS total FROM intervals),
+	\\ totals AS (SELECT *,max(total) OVER () AS peak,sum(total) OVER () AS volume FROM bins)
+	\\ SELECT strftime('%m/%d %H:%M:%S',lo,'unixepoch') AS stamp,strftime('%m/%d %H:%M:%S',hi-1,'unixepoch') AS finish,
+	\\ total,peak,volume,CASE WHEN total=0 THEN 0 ELSE max(2,100*total/peak) END AS height FROM totals ORDER BY i

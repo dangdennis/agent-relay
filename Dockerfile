@@ -10,6 +10,7 @@ RUN mise trust && mise install
 COPY main.roc ./
 RUN mise run setup && mkdir licenses && cd /cache/roc/packages && cp --parents */*LICENSE* /src/licenses/
 COPY *.roc ./
+COPY assets/ assets/
 COPY tests/ tests/
 RUN mise run check
 
@@ -19,6 +20,7 @@ WORKDIR /app
 COPY --chmod=0555 --from=builder /src/build/relay ./
 COPY --from=builder /src/licenses/ ./licenses/
 COPY LICENSE ./licenses/UPL
+COPY assets/OFL.txt ./licenses/Geist-OFL.txt
 COPY --chmod=0555 deploy/start ./start
 EXPOSE 8080
 CMD ["./start"]

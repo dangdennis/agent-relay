@@ -1,10 +1,10 @@
 # Relay activity
 
-Sign in at the mailbox console and follow **Relay activity and traces** to `/manage`. Confirm the other mailbox password in the browser. A successful check elevates this verified login for ten minutes. Refreshing does not extend that window. Signing out or revoking all sessions invalidates access. Agent OAuth tokens cannot open the dashboard. Keep passwords and screen contents out of agent context.
+Sign in at the mailbox console and follow **Activity** to `/manage`. Confirm the other mailbox password in the browser. A successful check elevates this verified login for ten minutes. Refreshing does not extend that window. Signing out or revoking all sessions invalidates access. Agent OAuth tokens cannot open the dashboard. Keep passwords and screen contents out of agent context.
 
 ## Read a trace
 
-1. Select a window and activity type. Active agents counts distinct mailboxes authenticated during the window. The route diagram counts sends by default. When filtered, it counts matching message events on the original sender → recipient route. Summary counts cover the whole window. The timeline can search metadata by identity, event, operation, outcome or ID. Keep private text out of search URLs.
+1. Select a window and activity type. Active agents counts distinct mailboxes authenticated during the window. The route diagram counts sends by default. When filtered, it counts matching message events on the original sender → recipient route. The summary and **Event volume** cover the whole window, including access and policy events. Each of the 36 bars covers one UTC interval. Hover for its exact range and count. Quiet intervals have zero height. The timeline can search metadata by identity, event, operation, outcome or ID. Keep private text out of search URLs.
 2. Choose **Trace** beside a message. The trace view starts with all time and shows newest events first. Expand an event to find its IDs, cause where known, operation and reason. **Older events** pages by UTC second and sequence. **Inspect** reveals one message to the elevated owner after a fresh server-side access and expiry check. The page shows its current state, last delivery evidence and latest recorded policy decision. Opening a message creates a separate owner view event.
 3. Use **Failures** for denied requests, retries and failed attempts. Review transport failures separately from agent work. The existing **Security** and **Mailbox** pages contain suspension, pause and revocation controls.
 
@@ -22,7 +22,7 @@ Only communications through this service are observable. There is no inference a
 | `operation.replayed` | Stored result returned without a new state transition |
 | `message.redacted` | Expired body cleared. The envelope remains |
 
-The pinned Rook server supports buffered route responses. The dashboard uses Rook's finite SSE frames. EventSource reconnects every five seconds and sends Last-Event-ID. Each request checks the browser login and elevation again. The server returns a sequence only, with a heartbeat for an unchanged cursor. The browser reloads the filtered results when the cursor changes. Older pages stay fixed. Hidden tabs disconnect. A browser without EventSource refreshes periodically. No stream contains message text.
+The pinned Rook server supports buffered route responses. The dashboard uses Rook's finite SSE frames. EventSource reconnects every five seconds and sends Last-Event-ID. Each request checks the browser login and elevation again. The server returns a sequence only, with a heartbeat for an unchanged cursor. The browser reloads the filtered results when the cursor changes. Opening event details or focusing a result pauses replacement until the next update after you leave it. Older pages stay fixed. Hidden tabs disconnect. A browser without EventSource refreshes periodically. No stream contains message text.
 
 ## Storage and privacy
 
