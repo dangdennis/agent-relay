@@ -206,6 +206,57 @@ def check_access():
     return cid, creds, dot, duet
 
 
+def check_mailbox_contract(binary):
+    """Freeze the existing MCP contract without requiring a third login."""
+    with running(binary):
+        resource = json.loads(http("/.well-known/oauth-protected-resource/mcp")[0])
+        assert resource["resource"] == base + "/mcp"
+        assert resource["authorization_servers"] == [base]
+        metadata = json.loads(http("/.well-known/oauth-authorization-server")[0])
+        assert metadata["registration_endpoint"] == base + "/oauth/register"
+        assert "S256" in metadata["code_challenge_methods_supported"]
+        assert "none" in metadata["token_endpoint_auth_methods_supported"]
+
+        dot = authorize("dot")[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        fields = {
+            "list_agents": set(),
+            "list_inbox": set(),
+            "get_thread": {"thread"},
+            "send_message": {"recipient", "body", "key"},
+            "claim_message": {"id", "key"},
+            "reply_message": {"id", "lease", "body", "key"},
+            "acknowledge_message": {"id", "lease", "key"},
+        }
+        for token, owner, peer in [(dot, "dot", "duet"), (duet, "duet", "dot")]:
+            assert call(token, "list_agents") == {"self": owner, "peer": peer}
+            tools = {t["name"]: t for t in rpc(token, "tools/list", {})["result"]["tools"]}
+            for name, names in fields.items():
+                schema = tools[name]["inputSchema"]
+                assert set(schema["required"]) == set(schema["properties"]) == names
+                assert schema["additionalProperties"] is False
+                assert tools[name]["annotations"]["readOnlyHint"] == ("key" not in names)
+
+        send = dict(recipient="duet", body="Synthetic summary", key="boundary")
+        for override in (dict(sender="duet"), dict(recipient="third"), dict(body=42),
+                         dict(body=" "), dict(body="x" * 8193), dict(key="x" * 129)):
+            assert call(dot, "send_message", **(send | override)) is None
+        assert call(duet, "list_inbox")["messages"] == []
+        assert call(dot, "send_message", **send)
+        assert call(duet, "list_inbox")["messages"][0]["sender"] == "dot"
+
+        # A redacted envelope lets us test a nonparticipant read on the real
+        # schema, without inventing credentials or bypassing vault encryption.
+        with database() as db:
+            db.execute(
+                "INSERT INTO messages(id,thread,sender,recipient,body,state,processed_at,redacted_at) "
+                "VALUES('private','private','third','duet','','processed',"
+                "unixepoch('now','-31 days'),unixepoch())"
+            )
+        assert call(duet, "get_thread", thread="private")["messages"][0]["id"] == "private"
+        assert call(dot, "get_thread", thread="private") == {"messages": []}
+
+
 def subscribe(duet):
     init = rpc(duet, "initialize", {"protocolVersion": "2025-11-25"})
     assert "events" in init["result"]["capabilities"]
@@ -448,6 +499,8 @@ def check_revocation(cid, creds, sub):
             form=True,
         )[0]
     )
+    http("/mcp", {}, token=creds["access_token"], status=(401,))
+    assert call(renewed["access_token"], "list_agents")["self"] == "dot"
     http("/oauth/revoke", dict(client_id=cid, token=renewed["refresh_token"]), form=True)
     http("/mcp", {}, token=renewed["access_token"], status=(401,))
     assert "Active inbox subscriptions · 0" in console("dot")
@@ -835,6 +888,8 @@ def wait_for_deferred_job(db):
 def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
     previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
+    env["RELAY_DB"] = str(fixture.parent / "contract.sqlite3")
+    check_mailbox_contract(binary)
     env["RELAY_DB"] = str(fixture.parent / "encryption.sqlite3")
     check_encryption(previous, binary)
     env["RELAY_DB"] = str(fixture.parent / "retention.sqlite3")
