@@ -1,4 +1,5 @@
 import Vault
+import Security
 import auth.Token
 import pf.Sqlite
 import rook.Codec
@@ -71,8 +72,8 @@ Store :: [].{
 	Error : [Storage, Refused(Str)]
 	Mutation : [Send(Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
 
-	write! : Sqlite.Db, Vault, Str, Str, Str, Mutation => Try(JsonValue, Error)
-	write! = |db, vault, owner, dest, key, mutation| {
+	write! : Sqlite.Db, Vault, { owner : Str, grant : Str }, Str, Str, Mutation => Try(JsonValue, Error)
+	write! = |db, vault, { owner, grant }, dest, key, mutation| {
 		# Preserve the serialized v1 fingerprint, including unused fields, across upgrades.
 		(op, recipient, body, id, lease) = match mutation {
 			Send(text) => ("send_message", dest, text, "", "")
@@ -93,6 +94,13 @@ Store :: [].{
 			|_| Storage,
 			|tx| {
 				conn = SQLite.within(tx)
+				# A policy change or revocation may have won the write lock since authentication.
+				policy = Security.policy!(conn)?
+				active : I64
+				active = SQLite.query("SELECT count(*) FROM rook_oauth_connections WHERE id=:grant AND owner=:owner AND expires>unixepoch()").one!(conn, { grant, owner }) ? |_| Storage
+				if active != 1 or policy.read_only != 0 or Security.suspended(policy, owner) {
+					return Err(Refused("Mailbox write access disabled."))
+				}
 				saved : [Some({ fingerprint : Str, result : Str }), None]
 				saved = SQLite.query("SELECT fingerprint,result FROM receipts WHERE actor=:owner AND op=:op AND key=:key").optional!(conn, { owner, op, key }) ? |_| Storage
 				match saved {

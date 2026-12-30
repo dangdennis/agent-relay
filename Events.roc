@@ -7,6 +7,8 @@ import rook.Codec
 import rook.JsonValue
 import rook.Res
 import sql.SQLite
+import Security
+import rook.Duration
 
 Events :: [].{
 	schema : List(Str)
@@ -21,6 +23,7 @@ Events :: [].{
 		match subscription!(db, grant, callback, call) {
 			Ok(value) => call.respond(value)
 			Err(Invalid) => call.reject({ code: -32602, message: "Invalid event parameters", reason: "invalid_params" })
+			Err(Paused) => call.reject({ code: -32015, message: "Subscriptions paused by owner", reason: "paused" })
 			Err(Callback) => call.reject({ code: -32015, message: "Callback verification failed", reason: "challenge_failed" })
 			Err(Storage) => call.reject({ code: -32603, message: "Cannot store subscription", reason: "unavailable" })
 		}
@@ -48,12 +51,19 @@ Events :: [].{
 			Err(_) => return { next: Fail("invalid notification"), writes: [] }
 		}
 		event = job.id.to_str()
-		found : Try([Some({ sealed : Str, stamp : Str }), None], Sqlite.QueryError)
+		found : Try([Some({ sealed : Str, stamp : Str, owner : Str }), None], Sqlite.QueryError)
 		found = SQLite.query(delivery_sql).optional!(SQLite.pool(db), { sid, message })
 		target = match found {
 			Err(_) => return { next: Retry("storage"), writes: [] }
 			Ok(None) => return { next: Complete, writes: [] }
 			Ok(Some(row)) => row
+		}
+		policy = match Security.policy!(SQLite.pool(db)) {
+			Ok(current) => current
+			Err(_) => return { next: Retry("storage"), writes: [] }
+		}
+		if policy.paused != 0 or Security.suspended(policy, target.owner) {
+			return { next: SleepFor("notify", Duration.minutes(1)), writes: [] }
 		}
 		sealed = target.sealed
 		payload : JsonValue
@@ -103,7 +113,7 @@ active_sql =
 
 # Recheck the grant and pending state after queueing, before calling the network.
 delivery_sql =
-	\\SELECT s.sealed,strftime('%Y-%m-%dT%H:%M:%SZ',m.created,'unixepoch') AS stamp
+	\\SELECT s.sealed,c.owner,strftime('%Y-%m-%dT%H:%M:%SZ',m.created,'unixepoch') AS stamp
 	\\FROM subscriptions s JOIN rook_oauth_connections c ON s.grant_id=c.id
 	\\JOIN messages m ON m.recipient=c.owner
 	\\WHERE s.sid=:sid AND m.id=:message AND m.state='pending'
@@ -176,7 +186,7 @@ parse_change = |grant, method, params| {
 	Ok(Subscribe({ sid, url, secret, seconds }))
 }
 
-subscription! : Sqlite.Db, Str, Webhook, Mcp.EventRequest => Try(JsonValue, [Storage, Invalid, Callback])
+subscription! : Sqlite.Db, Str, Webhook, Mcp.EventRequest => Try(JsonValue, [Storage, Invalid, Callback, Paused])
 subscription! = |db, grant, callback, call| {
 	change = parse_change(grant, call.method(), call.params()) ? |_| Invalid
 	conn = SQLite.pool(db)
@@ -187,6 +197,10 @@ subscription! = |db, grant, callback, call| {
 			return Ok(Object([]))
 		}
 		Subscribe(request) => request
+	}
+	policy = Security.policy!(conn)?
+	if policy.paused != 0 or policy.read_only != 0 {
+		return Err(Paused)
 	}
 	prior : { sealed : Str, expires : I64 }
 	prior = SQLite.query(prepare_sql).one!(conn, { sid, grant }) ? |_| Storage

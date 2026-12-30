@@ -59,6 +59,7 @@ Python runs only in tests. The smoke suite first checks the production binary re
 | --- | --- |
 | [main.roc](../main.roc) | Environment, origins, startup credentials and port |
 | [Web.roc](../Web.roc) | App assembly, migrations, OAuth, sessions, CSRF, HTTP routes and job runner |
+| [Security.roc](../Security.roc) | Persistent owner controls, grant and session revocation, security events |
 | [Views.roc](../Views.roc) | Page layout, login, OAuth consent, mailbox status and CSS |
 | [Mailbox.roc](../Mailbox.roc) | MCP discovery, scope filtering, required arguments and conversion to typed mutations |
 | [Store.roc](../Store.roc) | Participant reads, leases, atomic writes, budgets, replay receipts and body retention |

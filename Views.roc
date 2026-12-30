@@ -4,6 +4,7 @@ import rook.Html
 import rook.Attr
 import Store
 import Events
+import Security
 
 Views :: [].{
 	document : Str, List(Html) -> Html.Document
@@ -59,6 +60,7 @@ Views :: [].{
 
 	home : Html, List(Store.History), List(OAuth.Connection), List(Events.Subscription) -> List(Html)
 	home = |csrf, rows, connections, subscriptions| [
+		Html.p([], [Html.a([Attr.href("/security")], [Html.text("Security controls and activity")])]),
 		Html.small([], [Html.text(subscription_status(subscriptions))]),
 		Html.h2([], [Html.text("Recent messages")]),
 		Html.small([], [Html.text("Latest 50 messages · Times in UTC")]),
@@ -69,6 +71,42 @@ Views :: [].{
 		Html.when(connections.is_empty(), Html.p([], [Html.text("No active OAuth connections for this mailbox.")])),
 		Html.ul([], connections.map(|connection| connection_item(csrf, connection))),
 	]
+
+	security : Html, Str, Security.Policy, List(Security.Event) -> List(Html)
+	security = |csrf, owner, policy, events| {
+		peer = if (owner == "dot") "duet" else "dot"
+		choice = |action, label| Html.option([Attr.value(action)], [Html.text(label)])
+		choices = [
+			choice("", "Choose an action"),
+			if (policy.dot == 0) choice("suspend-dot", "Suspend Dot") else choice("resume-dot", "Resume Dot"),
+			if (policy.duet == 0) choice("suspend-duet", "Suspend Duet") else choice("resume-duet", "Resume Duet"),
+			if (policy.read_only == 0) choice("read-only", "Make mailboxes read-only") else choice("read-write", "Allow mailbox writes"),
+			if (policy.paused == 0) choice("pause-webhooks", "Pause all webhooks") else choice("resume-webhooks", "Resume webhooks"),
+			choice("revoke-all", "Revoke all connections and sign out everyone"),
+		]
+		alert = |active, label| Html.when(active, Html.p([Attr.role("alert")], [Html.text(label)]))
+		[
+			Html.a([Attr.href("/")], [Html.text("Back to ${owner} mailbox")]),
+			alert(policy.dot != 0, "Dot is suspended."),
+			alert(policy.duet != 0, "Duet is suspended."),
+			alert(policy.read_only != 0, "Both mailboxes are read-only."),
+			alert(policy.paused != 0, "Webhook delivery is paused."),
+			Html.p([], [Html.text("Suspension stops agent access and incoming notifications for one mailbox. Read-only mode blocks mailbox changes. Pause webhooks separately to stop delivery.")]),
+			Html.form(
+				[Attr.action("/security"), Attr.method("post")],
+				[
+					csrf,
+					Html.label([], [Html.text("Action "), Html.select([Attr.name("action"), Attr.required], choices)]),
+					Html.label([], [Html.text("Confirm with the ${peer} mailbox password"), Html.input([Attr.type_("password"), Attr.autocomplete("off"), Attr.name("password"), Attr.required])]),
+					Html.button([], [Html.text("Apply change")]),
+				],
+			),
+			Html.small([], [Html.text("Revoking all connections signs out both agents and every browser, including this one. Reconnect and subscribe again to restore delivery.")]),
+			Html.h2([], [Html.text("Recent security activity")]),
+			Html.small([], [Html.text("Latest 20 events · Times in UTC")]),
+			Html.ul([], events.map(|event| Html.li([], [Html.text("${event.stamp} · ${event.actor} · ${event.action}")]))),
+		]
+	}
 
 	styles : Str
 	styles =
@@ -88,7 +126,7 @@ Views :: [].{
 		\\li p{white-space:pre-wrap}
 		\\li form{display:flex;gap:1rem;align-items:center;justify-content:space-between;flex-wrap:wrap}
 		\\label{display:block;font-size:.95rem;font-weight:600;margin-bottom:1.15rem}
-		\\input:not([type=checkbox]){display:block;width:100%;padding:.7rem;border-radius:.42rem;border:1px solid #93aba2;font:inherit;margin-top:.35rem}
+		\\select,input:not([type=checkbox]){display:block;width:100%;padding:.7rem;border-radius:.42rem;border:1px solid #93aba2;font:inherit;margin-top:.35rem}
 		\\input[type=checkbox]{accent-color:var(--green)}
 		\\button{cursor:pointer;font:600 .94rem/1.5 system-ui;background:var(--green);color:#fff;border:0;border-radius:.45rem;padding:.65rem 1.1rem}
 		\\button:hover{background:var(--ink)}

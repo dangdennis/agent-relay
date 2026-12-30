@@ -25,3 +25,18 @@ Use synthetic data until recovery and account tests pass. The proposed 90-day li
 The linked Rook platform uses AES-256-GCM with a fresh nonce for each body. Associated data binds the message ID, thread, parent, sender and recipient. A random data key encrypts the bodies. SQLite holds only a wrapped copy of that key. Authentication failures fail the read. The console and MCP decrypt for authorized participants.
 
 This protects a copied database when the wrapping secret stays private. The running server and receiving provider see plaintext. Metadata, operation keys and replay fingerprints remain visible. Predictable text may be guessable from fingerprints. Treat backups made before migration 8 and residual SQLite pages as sensitive. See [key recovery and rotation](deployment.md#message-keys).
+
+## Owner controls
+
+Open `/security` from the signed-in console. Each change requires a CSRF token and fresh verification of the **other** mailbox password, subject to the login rate limits. For example, sign in as Dot and confirm with Duet's password. This assumes a single human owns both mailboxes and keeps both passwords out of agent context. The two passwords are the same type of factor. MCP tokens have no administrative access.
+
+| Action | Effect |
+| --- | --- |
+| Suspend Dot or Duet | Blocks that mailbox's MCP endpoint, new consent and notifications to it. The peer can queue messages. Existing grants remain usable on resume. |
+| Make mailboxes read-only | Keeps polling and history available. Blocks sends, claims, replies, acknowledgements and new or renewed subscriptions. Existing notifications continue. |
+| Pause webhooks | Stops new callback challenges and renewals. Pending notifications wait until the next check after resume, normally within one awake minute. Expired, revoked or already handled work is skipped. |
+| Revoke all | Clears OAuth codes, grants, refresh history, subscriptions and all browser sessions together. Keeps policy, messages, receipts, audit data and registered client metadata. |
+
+Changes survive restarts. The owner can still sign in, disconnect an agent and reverse restrictions. Unsubscribe remains available during read-only mode and webhook pauses. Retention continues. Requests already in flight may finish. None of these settings revokes independent access to Google or other services.
+
+The page shows active restrictions and the last 20 security events in UTC. SQLite keeps timestamps, mailbox names and fixed actions for sign-ins, grant creation and removal, failed control verification and changes. Access to this history requires a browser login. Restrict volume access because the audit trail is local and mutable.
