@@ -21,6 +21,7 @@ COPY --chmod=0555 --from=builder /src/build/relay ./
 COPY --from=builder /src/licenses/ ./licenses/
 COPY LICENSE ./licenses/UPL
 COPY assets/OFL.txt ./licenses/Geist-OFL.txt
+COPY assets/htmx-LICENSE ./licenses/htmx-LICENSE
 COPY --chmod=0555 deploy/start ./start
 EXPOSE 8080
 CMD ["./start"]

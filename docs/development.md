@@ -32,6 +32,16 @@ Web.roc embeds [assets](../assets) at compile time. Rebuild after edits. Keep th
 
 The Latin variable fonts are the normal weight-axis WOFF2 files from `@fontsource-variable/geist` and `@fontsource-variable/geist-mono` 6.0.2. Keep [the SIL Open Font License](../assets/OFL.txt) with the binaries and runtime image. No Node build or external font service is required.
 
+### HTMX in the management console
+
+The full management page loads HTMX and the activity script from the relay. Rook’s `Htmx.boost` enhances links and forms using their existing URLs and CSRF fields. `Views.console` returns the title and body for HTMX navigation. The dashboard separately handles `HX-Target: results` for live refresh. These headers only select the response format. All three responses pass the same owner checks and use `no-store`. The login, OAuth consent, mailbox, unlock and security pages use standard navigation.
+
+Keep the same-origin policy, disabled history snapshots, and restrictions on script evaluation. Rook’s default `Htmx.script` points to a CDN. Serve the embedded [HTMX 2.0.11](../assets/htmx-2.0.11.min.js) instead. This is the unmodified `dist/htmx.min.js` from [htmx.org on npm](https://www.npmjs.com/package/htmx.org/v/2.0.11), with the [0BSD license](../assets/htmx-LICENSE). For an update, verify the package against its published SHA-512 integrity value, extract the script and license, bump the versioned paths in Web and Views, and update the SHA-256 check in `tests/smoke.py`. The Docker build needs no Node tooling.
+
+The small [activity script](../assets/activity.js) handles stream lifecycle, visibility, status and the guard for open or focused results. Each Rook SSE response ends after one cursor. EventSource reconnects automatically. Only a changed cursor triggers an HTMX request. The fallback uses the same event and HTML fragment. See [live update behavior](activity.md).
+
+For a browser regression check, use synthetic clients on loopback. Watch the network panel while applying a filter, paging back and opening a trace and inspector. Verify that old pages stop polling, the newest page resumes, and a new message updates only the results. Open an event and edit search text during delivery. Check installation, invalid input, code disappearance on refresh, revocation and Back. Verify the absence of third-party requests and HTMX history snapshots. Repeat with JavaScript disabled for ordinary form submissions.
+
 ## Edit and verify
 
 ```sh
@@ -69,7 +79,7 @@ Python runs only in tests. The smoke suite first checks the production binary re
 | [Enrollment.roc](../Enrollment.roc), [Probe.roc](../Probe.roc) and [AgentsPage.roc](../AgentsPage.roc) | Delegated OAuth consent, synthetic inbox and installation wizard |
 | [Security.roc](../Security.roc) | Mailbox pairing, write authorization, owner controls, revocation and security events |
 | [Views.roc](../Views.roc) | Page layout, navigation, login, OAuth consent and mailbox status |
-| [assets](../assets) | Shared styles, live updates, Geist fonts and license |
+| [assets](../assets) | Shared styles, HTMX, live updates, Geist fonts and licenses |
 | [Mailbox.roc](../Mailbox.roc) | MCP discovery, scope filtering, required arguments and conversion to typed mutations |
 | [Store.roc](../Store.roc) | Participant reads, leases, atomic writes, budgets, replay receipts and body retention |
 | [Journal.roc](../Journal.roc) | Immutable migration 10, historical metadata and state triggers |

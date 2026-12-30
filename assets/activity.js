@@ -1,66 +1,64 @@
-const root = document.querySelector('main');
-const statusLine = document.getElementById('live');
-let events, staleTimer, busy = false;
+// Rook ends each SSE response after one cursor. EventSource reconnects
+// normally. HTMX handles all HTML transfers, swaps and request priority.
+let stream, timer;
 
-function status(state, label) {
-  statusLine.dataset.state = state;
-  statusLine.textContent = label;
+function statusLine(state = 'live', label = 'Updated ' + new Date().toISOString().slice(11, 19) + ' UTC') {
+  const live = document.querySelector('#live[hx-get]');
+  if (!live) return;
+  live.dataset.state = state;
+  live.textContent = label;
 }
 
-function updated() {
-  status('live', 'Updated ' + new Date().toISOString().slice(11, 19) + ' UTC');
-}
-
-async function refresh() {
-  if (busy || document.hidden) return;
-  busy = true;
-  try {
-    const page = await fetch(location.href, {cache: 'no-store'});
-    if (!page.ok) throw Error();
-    const next = new DOMParser().parseFromString(await page.text(), 'text/html');
-    if (!next.getElementById('results')) return location.reload();
-    if (document.querySelector('details[open], #results :focus')) {
-      status('paused', 'Updates paused');
-      return;
-    }
-    document.getElementById('results').replaceWith(next.getElementById('results'));
-    root.dataset.cursor = next.querySelector('main').dataset.cursor;
-    updated();
-  } catch {
-    status('retry', 'Refresh unavailable');
-  } finally {
-    busy = false;
-  }
-}
-
-// The server returns one frame per request. EventSource reconnects normally
-// after each frame, so show a warning only after two missed intervals.
-function expectFrame() {
-  clearTimeout(staleTimer);
-  staleTimer = setTimeout(() => status('retry', 'Reconnecting'), 12000);
+function disconnect() {
+  stream?.close();
+  clearTimeout(timer);
 }
 
 function connect() {
-  events?.close();
-  clearTimeout(staleTimer);
-  if (document.hidden) return;
-  events = new EventSource('/manage/events?after=' + root.dataset.cursor);
+  disconnect();
+  const live = document.querySelector('#live[hx-get]');
+  if (!live || document.hidden) return;
+
+  const refresh = () => htmx.trigger(live, 'relay-update');
+  const poll = () => {
+    clearTimeout(timer);
+    timer = setInterval(refresh, 15000);
+  };
+  if (!window.EventSource) return poll();
+
+  const cursor = () => document.getElementById('results').dataset.cursor;
+  const expectFrame = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => statusLine('retry', 'Reconnecting'), 12000);
+  };
+  stream = new EventSource('/manage/events?after=' + cursor());
   expectFrame();
   for (const name of ['activity', 'heartbeat']) {
-    events.addEventListener(name, event => {
+    stream.addEventListener(name, event => {
       expectFrame();
-      if (event.data !== root.dataset.cursor) refresh();
-      else updated();
+      if (event.data !== cursor()) refresh();
+      else statusLine();
     });
   }
-  events.onerror = () => {
-    if (events.readyState === EventSource.CLOSED) refresh();
+  stream.onerror = () => {
+    if (stream.readyState !== EventSource.CLOSED) return;
+    poll();
+    refresh();
   };
 }
 
-if (window.EventSource) {
-  document.addEventListener('visibilitychange', connect);
-  connect();
-} else {
-  setInterval(refresh, 15000);
-}
+document.addEventListener('visibilitychange', connect);
+htmx.onLoad(element => {
+  if (element.matches('body, main')) connect();
+  if (element.id === 'results') statusLine();
+});
+htmx.on('htmx:beforeCleanupElement', ({target}) => {
+  if (target.id === 'live') disconnect();
+});
+htmx.on('htmx:beforeSwap', event => {
+  if (event.target.id !== 'results') return;
+  if (document.hidden || event.target.querySelector('details[open], :focus')) {
+    event.preventDefault();
+    statusLine('paused', 'Updates paused');
+  } else if (event.detail.isError) statusLine('retry', 'Refresh unavailable');
+});

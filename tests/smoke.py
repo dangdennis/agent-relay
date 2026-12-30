@@ -57,7 +57,12 @@ def wait_for_rows(db, query, params=(), *, minimum=1):
         time.sleep(0.1)
 
 
-def http(path, data=None, *, form=False, cookie="", token="", status=(200,), headers=None):
+def http(path, data=None, **options):
+    body, headers = http_response(path, data, **options)
+    return body, headers.get("Set-Cookie", "").split(";")[0]
+
+
+def http_response(path, data=None, *, form=False, cookie="", token="", status=(200,), headers=None):
     conn = HTTPConnection("127.0.0.1", port, timeout=10)
     h = dict(headers or {})
     if token:
@@ -72,7 +77,7 @@ def http(path, data=None, *, form=False, cookie="", token="", status=(200,), hea
     body = res.read().decode()
     conn.close()
     assert res.status in status, (path.split("?")[0], res.status, body[:150])
-    return body, res.getheader("Set-Cookie", "").split(";")[0]
+    return body, res.headers
 
 
 def csrf(body):
@@ -897,12 +902,49 @@ def check_assets():
     css = http("/relay.css")[0]
     assert "@font-face" in css and "https://" not in css
     assert "<svg" in http("/relay.svg")[0]
+    script, headers = http_response("/htmx-2.0.11.min.js")
+    assert headers["Content-Type"].startswith("text/javascript")
+    assert "immutable" in headers["Cache-Control"]
+    assert hashlib.sha256(script.encode()).hexdigest() == "d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717"
     for font in ("geist", "geist-mono"):
         with closing(HTTPConnection("127.0.0.1", port, timeout=10)) as client:
             client.request("GET", f"/{font}.woff2")
             response = client.getresponse()
             assert response.status == 200 and response.getheader("Content-Type") == "font/woff2"
             assert response.read() == Path(f"assets/{font}.woff2").read_bytes()
+
+
+HX = {"HX-Request": "true", "HX-Boosted": "true"}
+LIVE = {"HX-Request": "true", "HX-Target": "results"}
+
+
+def check_fragments(cookie, elevated, detail):
+    # Request headers can select HTML, never confer identity or elevation.
+    for path in ("/manage", "/manage/agents", detail):
+        body, headers = http_response(path, headers=LIVE, status=(204,))
+        assert not body and headers["HX-Redirect"].startswith("/login?")
+        body, headers = http_response(path, headers=LIVE, cookie=cookie, status=(204,))
+        assert not body and headers["HX-Redirect"] == "/manage"
+
+    page, headers = http_response("/manage", cookie=elevated)
+    assert 'src="/htmx-2.0.11.min.js"' in page and 'hx-history="false"' in page
+    assert 'hx-trigger="relay-update"' in page and 'hx-target="#results"' in page
+    csp = headers["Content-Security-Policy"]
+    assert "'self'" in csp and "https://" not in csp and "'unsafe-eval'" not in csp
+    config = json.loads(html.unescape(re.search('name="htmx-config" content="([^"]+)"', page)[1]))
+    assert config["historyCacheSize"] == 0 and config["refreshOnHistoryMiss"]
+    assert not config["allowEval"] and not config["allowScriptTags"] and not config["includeIndicatorStyles"]
+    path = "/manage?kind=sent&window=week&q=message"
+    nav, _ = http_response(path, headers=HX, cookie=elevated)
+    assert "<title>" in nav and "<main" in nav and "<script" not in nav and "<html" not in nav
+    assert 'hx-boost="true"' in nav and "message.received" not in nav
+    live, headers = http_response(path, headers=LIVE, cookie=elevated)
+    assert "no-store" in headers["Cache-Control"]
+    assert {"HX-Request", "HX-Target"} <= set(headers["Vary"].split(", "))
+    assert live.startswith('<div id="results" data-cursor="') and live in nav
+    assert "message.sent" in live and "private marker" not in live
+    assert "<form" not in live and "<script" not in live
+    assert 'hx-trigger="relay-update"' not in http_response(path + "&cursor=1", headers=HX, cookie=elevated)[0]
 
 
 def check_dashboard(binary):
@@ -918,7 +960,7 @@ def check_dashboard(binary):
         for path in ("/manage", "/manage/events", detail):
             http(path, token=dot, status=(303,))
         before, cookie = http("/manage", cookie=sessions["dot"])
-        assert "Open activity" in before and trace not in before
+        assert "Open activity" in before and trace not in before and "<script" not in before
         cookie = cookie or sessions["dot"]
         http("/manage/events", cookie=cookie, status=(403,))
         http(detail, cookie=cookie, status=(403,))
@@ -928,6 +970,7 @@ def check_dashboard(binary):
             form=True, cookie=cookie, status=(303,),
         )
         assert elevated
+        check_fragments(cookie, elevated, detail)
         http("/manage/events", cookie=cookie, status=(403,))
         page = http("/manage", cookie=elevated)[0]
         assert "Message flow" in page and "message.sent" in page and "message.received" in page
@@ -942,20 +985,21 @@ def check_dashboard(binary):
         first = http("/manage/events", cookie=elevated)[0]
         assert re.fullmatch(r"event: activity\nid: (\d+)\nretry: 5000\ndata: \1\n\n", first)
         cursor = re.search(r"id: (\d+)", first)[1]
-        headers = {"Last-Event-ID": cursor}
-        unchanged = http("/manage/events", cookie=elevated, headers=headers)[0]
+        resume = {"Last-Event-ID": cursor}
+        unchanged = http("/manage/events", cookie=elevated, headers=resume)[0]
         assert unchanged == first.replace("event: activity", "event: heartbeat")
         assert "Trace explorer" in http("/manage?trace=" + trace, cookie=elevated)[0]
         assert "message.received" not in http("/manage?kind=sent", cookie=elevated)[0]
         assert "No events match" in http("/manage?q=xxxxnomatch", cookie=elevated)[0]
-        inspect = http(detail, cookie=elevated)[0]
+        inspect, inspector_headers = http_response(detail, headers=HX, cookie=elevated)
+        assert "no-store" in inspector_headers["Cache-Control"] and "<html" not in inspect
         assert "&lt;b&gt;private marker&lt;/b&gt;" in inspect
         assert "send_message · allowed" in inspect and "No callback evidence" in inspect
         assert call(dot, "claim_message", id=msg["id"], key="blocked-claim") is None
         blocked = http("/manage?trace=" + trace + "&kind=problems", cookie=elevated)[0]
         assert "permission.denied" in blocked and "claim_message unavailable" in blocked
         http(detail + "x", cookie=elevated, status=(404,))
-        changed = http("/manage/events", cookie=elevated, headers=headers)[0]
+        changed = http("/manage/events", cookie=elevated, headers=resume)[0]
         assert changed.startswith("event: activity") and changed != first
         with database() as db:
             assert db.execute(
@@ -974,6 +1018,7 @@ def check_dashboard(binary):
         assert len(ids(page)) == 30 and ids(previous) and ids(page).isdisjoint(ids(previous))
         control("duet", "revoke-all")
         http("/manage/events", cookie=elevated, status=(303,))
+        assert http_response("/manage", headers=LIVE, cookie=elevated, status=(204,))[1]["HX-Redirect"].startswith("/login?")
 
 
 def check_traces(fixture):
@@ -1106,11 +1151,15 @@ def check_google_preset(binary):
         path = "/manage/agents"
         wizard = http(path + "?install=1", cookie=browser)[0]
         agent = "gemini-test"
-        page = http(
-            path, dict(action="register", _csrf=csrf(wizard), id=agent, name="Test", provider="Google",
-                       transport="poll", capabilities="", peer="", direction="none"),
-            cookie=browser, form=True,
-        )[0]
+        fields = dict(action="register", id=agent, name="Test", provider="Google",
+                      transport="poll", capabilities="", peer="", direction="none")
+        http(path, fields, headers=HX, cookie=browser, form=True, status=(403,))
+        fields["_csrf"] = csrf(wizard)
+        invalid = http(path, dict(fields, id="../escape"), headers=HX, cookie=browser, form=True, status=(422,))[0]
+        assert "Check agent settings" in invalid and "<html" not in invalid
+        page, headers = http_response(path, fields, headers=HX, cookie=browser, form=True)
+        assert headers["HX-Replace-Url"] == path + "?id=" + agent and "no-store" in headers["Cache-Control"]
+        assert "<html" not in page and "<script" not in page
         assert "Custom apps" in page and "self is gemini-test and status is testing" in page
         code = re.search(r'class="secret">([a-f0-9]{64})<', page)[1]
         cid, creds = authorize("dot", browser=browser, agent=agent, enrollment=code)
@@ -1143,8 +1192,9 @@ def check_google_preset(binary):
         )[0])
         assert renewed["refresh_token"] != creds["refresh_token"]
         assert call(renewed["access_token"], "list_agents") == identity
-        http(path, dict(action="revoke", id=agent, _csrf=csrf(verified)),
-             cookie=browser, form=True, status=(303,))
+        revoked = http(path, dict(action="revoke", id=agent, _csrf=csrf(verified)),
+                       headers=HX, cookie=browser, form=True)[0]
+        assert "Access ended permanently" in revoked and code not in revoked
         http("/mcp", {}, token=renewed["access_token"], status=(401,))
         for original in (dot, duet):
             assert call(original, "list_inbox") == {"messages": []}
