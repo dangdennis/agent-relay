@@ -32,6 +32,7 @@ import Store
 import Vault
 import Views
 import Security
+import Journal
 import Events
 import jobs.Runner
 import jobs.Jobs
@@ -68,6 +69,7 @@ Web :: [].{
 				{ version: 7, statements: Store.retention_schema },
 				{ version: 8, statements: Vault.schema },
 				{ version: 9, statements: Security.schema },
+				{ version: 10, statements: Journal.schema },
 			],
 		) ? |_| Fail("cannot migrate ${file}")
 		SQLite.query(Store.redact_sql).execute!(SQLite.pool(db), {}) ? |_| Fail("cannot apply message retention")
