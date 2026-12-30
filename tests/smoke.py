@@ -376,17 +376,30 @@ def check_settled_decision(dot, duet):
     assert "1 claim · No webhook receipt" in console("dot")
 
 
-def check_logout():
-    home, cookie = http("/", cookie=sessions["duet"])
+def check_disconnect_and_logout(duet):
+    home = console("duet")
     assert "Synthetic conflict" in home and "Last webhook status 204" in home
+    grant = re.search('name="id" value="([^"]+)"', home)[1]
+
+    def disconnect(user):
+        http(
+            "/agents/disconnect", dict(id=grant, _csrf=csrf(console(user))),
+            form=True, cookie=sessions[user], status=(303,),
+        )
+
+    disconnect("dot")
+    assert call(duet, "list_agents")["self"] == "duet"
+    disconnect("duet")
+    http("/mcp", {}, token=duet, status=(401,))
     http(
         "/logout",
-        dict(_csrf=csrf(home)),
+        dict(_csrf=csrf(console("duet"))),
         form=True,
-        cookie=cookie or sessions["duet"],
+        cookie=sessions["duet"],
         status=(303,),
     )
-    http("/", cookie=sessions["duet"], status=(303,))
+    for path in ("/", "/security", "/oauth/authorize"):
+        http(path, cookie=sessions["duet"], status=(303,))
 
 
 def check_review(dot, duet):
@@ -694,23 +707,30 @@ def check_encryption(previous, binary):
             assert call(duet, "get_thread", thread=other["thread"]) is None
             db.execute("UPDATE messages SET body=? WHERE id=?", (bodies[other["id"]], other["id"]))
 
+    # While still on bootstrap any valid independent key would work. This
+    # isolates the reuse check from the later wrong-key authentication check.
+    webhook = env["WEBHOOK_ENCRYPTION_KEY"]
+    bootstrap = read_key()
+    for invalid in ("not-a-valid-wrapping-key", webhook, webhook.upper()):
+        expect_start_failure(binary, MESSAGE_ENCRYPTION_KEY=invalid)
+        assert read_key() == bootstrap
+
     original = env["MESSAGE_ENCRYPTION_KEY"]
     with running(binary):
         mode, wrapped = read_key()
         assert mode == "dedicated"
         assert call(dot, "get_thread", thread=root["thread"])["messages"][0]["body"] == request["body"]
 
-    webhook = env["WEBHOOK_ENCRYPTION_KEY"]
-    for invalid in ("", "not-a-valid-wrapping-key", webhook, webhook.upper(), secrets.token_hex(32)):
+    for invalid in ("", secrets.token_hex(32)):
         expect_start_failure(binary, MESSAGE_ENCRYPTION_KEY=invalid)
         assert read_key() == (mode, wrapped)
 
     rotated = secrets.token_hex(32)
     with running(binary, MESSAGE_ENCRYPTION_KEY=rotated, MESSAGE_ENCRYPTION_KEY_PREVIOUS=original):
-        new_key = read_key()
-        assert new_key != (mode, wrapped)
+        new_mode, rewrapped = read_key()
+        assert new_mode == "dedicated" and rewrapped != wrapped
     with running(binary, MESSAGE_ENCRYPTION_KEY=rotated), database() as db:
-        assert read_key() == new_key
+        assert read_key() == (new_mode, rewrapped)
         assert dict(db.execute("SELECT id,body FROM messages")) == bodies
         assert call(duet, "list_inbox")["messages"][0]["body"] == request["body"]
 
@@ -848,7 +868,7 @@ def run(fixture):
         check_review(dot, duet)
         check_budget(dot, duet)
         check_gone(dot, duet, sub)
-        check_logout()
+        check_disconnect_and_logout(duet)
         check_revocation(cid, creds, sub)
     print(
         "PASS owner controls, encryption, retention, OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
