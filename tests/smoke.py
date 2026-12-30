@@ -1097,6 +1097,59 @@ def elevated_browser():
     return elevated
 
 
+def check_google_preset(binary):
+    """Rehearse the documented no-peer flow locally. No Google account is involved."""
+    with running(binary):
+        dot = authorize("dot")[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        browser = elevated_browser()
+        path = "/manage/agents"
+        wizard = http(path + "?install=1", cookie=browser)[0]
+        agent = "gemini-test"
+        page = http(
+            path, dict(action="register", _csrf=csrf(wizard), id=agent, name="Test", provider="Google",
+                       transport="poll", capabilities="", peer="", direction="none"),
+            cookie=browser, form=True,
+        )[0]
+        assert "Custom apps" in page and "self is gemini-test and status is testing" in page
+        code = re.search(r'class="secret">([a-f0-9]{64})<', page)[1]
+        cid, creds = authorize("dot", browser=browser, agent=agent, enrollment=code)
+        token = creds["access_token"]
+
+        def check_steps(completed):
+            detail = http(path + "?id=" + agent, cookie=browser)[0]
+            assert code not in detail
+            steps = re.findall(r"<dd>(Complete|Waiting)</dd>", detail)
+            assert steps == ["Complete"] * completed + ["Waiting"] * (4 - completed)
+            assert ("Activate gemini-test" in detail) == (completed == 4)
+            return detail
+
+        check_steps(0)
+        identity = dict(self=agent, status="testing")
+        assert call(token, "list_agents") == identity
+        check_steps(1)
+        item, = call(token, "list_inbox")["messages"]
+        assert item["recipient"] == agent
+        check_steps(2)
+        lease = call(token, "claim_message", id=item["id"], key="claim")
+        check_steps(3)
+        ack = call(token, "acknowledge_message", **lease, key="ack")
+        assert ack["processed"] and call(token, "acknowledge_message", **lease, key="ack") == ack
+        verified = check_steps(4)
+        assert call(token, "send_message", recipient="dot", body="test", key="blocked") is None
+        renewed = json.loads(http(
+            "/oauth/token", dict(client_id=cid, grant_type="refresh_token", refresh_token=creds["refresh_token"]),
+            form=True,
+        )[0])
+        assert renewed["refresh_token"] != creds["refresh_token"]
+        assert call(renewed["access_token"], "list_agents") == identity
+        http(path, dict(action="revoke", id=agent, _csrf=csrf(verified)),
+             cookie=browser, form=True, status=(303,))
+        http("/mcp", {}, token=renewed["access_token"], status=(401,))
+        for original in (dot, duet):
+            assert call(original, "list_inbox") == {"messages": []}
+
+
 def check_handoff(dot, duet, atlas, browser, change, claim, msg, private):
     """Link a summary to its source without giving the third party the original thread."""
     related = dict(**claim, recipient="duet", body="Only this summary", key="handoff")
@@ -1359,6 +1412,8 @@ def run(fixture):
     previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
     env["RELAY_DB"] = str(fixture.parent / "registry.sqlite3")
     check_registry(binary, fixture)
+    env["RELAY_DB"] = str(fixture.parent / "preset.sqlite3")
+    check_google_preset(binary)
     env["RELAY_DB"] = str(fixture.parent / "dashboard.sqlite3")
     check_dashboard(binary)
     env["RELAY_DB"] = str(fixture.parent / "traces.sqlite3")
