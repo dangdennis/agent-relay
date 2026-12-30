@@ -87,8 +87,14 @@ Vault :: { key : Aead.Key }.{
 	}
 }
 
+# This ordered JSON representation is part of the storage
+# format. Field names and record ordering can change without invalidating it.
 context : Vault.Envelope -> List(U8)
-context = |msg| "relay.body.v1/${Json.to_str(msg)}".to_utf8()
+context = |msg| {
+	fields = [msg.id, msg.thread, msg.parent, msg.sender, msg.recipient]
+	"relay.body.v1/${Json.to_str(fields)}".to_utf8()
+}
+expect context({ id: "m", thread: "t", parent: "", sender: "dot", recipient: "duet" }) == "relay.body.v1/[\"m\",\"t\",\"\",\"dot\",\"duet\"]".to_utf8()
 
 key_context : Str -> List(U8)
 key_context = |mode| "relay.key.v1/${mode}".to_utf8()

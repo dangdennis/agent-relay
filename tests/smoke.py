@@ -638,12 +638,33 @@ def check_live_retention(db, dot, duet, late):
     ).fetchone() == (2,)
 
 
+def expect_start_failure(binary):
+    result = subprocess.run([str(Path(binary).resolve())], env=env, capture_output=True, timeout=10)
+    assert result.returncode != 0
+    for name, value in env.items():
+        if value and ("PASSWORD" in name or "KEY" in name):
+            assert value.encode() not in result.stderr + result.stdout
+
+
 def check_encryption(previous, binary):
     request = dict(recipient="duet", key="original", body="Private fixture 🔒")
     with running(previous, crash=True):
         dot = authorize("dot")[1]["access_token"]
         duet = authorize("duet")[1]["access_token"]
         root = call(dot, "send_message", **request)
+
+    # Interrupt the migration after the body writes but before the key commits.
+    with sqlite3.connect(env["RELAY_DB"]) as db:
+        if db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0] < 8:
+            db.execute(
+                "CREATE TRIGGER interrupt_migration AFTER UPDATE OF body ON messages "
+                "BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END"
+            )
+            db.commit()
+            expect_start_failure(binary)
+            assert db.execute("SELECT body FROM messages").fetchone() == (request["body"],)
+            assert db.execute("SELECT mode,wrapped FROM message_key").fetchone() == ("new", "")
+            db.execute("DROP TRIGGER interrupt_migration")
 
     def read_key():
         with sqlite3.connect(env["RELAY_DB"]) as db:
@@ -670,11 +691,10 @@ def check_encryption(previous, binary):
         assert mode == "dedicated"
         assert call(dot, "get_thread", thread=root["thread"])["messages"][0]["body"] == request["body"]
 
-    for invalid in ("", "short", env["WEBHOOK_ENCRYPTION_KEY"], secrets.token_hex(32)):
+    for invalid in ("", "not-a-valid-wrapping-key", env["WEBHOOK_ENCRYPTION_KEY"], secrets.token_hex(32)):
         env["MESSAGE_ENCRYPTION_KEY"] = invalid
-        result = subprocess.run([str(Path(binary).resolve())], env=env, capture_output=True, timeout=10)
-        assert result.returncode != 0 and read_key() == (mode, wrapped)
-        assert original.encode() not in result.stderr
+        expect_start_failure(binary)
+        assert read_key() == (mode, wrapped)
 
     env["MESSAGE_ENCRYPTION_KEY"] = secrets.token_hex(32)
     env["MESSAGE_ENCRYPTION_KEY_PREVIOUS"] = original
