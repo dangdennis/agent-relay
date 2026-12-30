@@ -7,17 +7,70 @@ import Events
 import Security
 
 Views :: [].{
-	document : Str, List(Html) -> Html.Document
-	document = |title, content| {
-		heading = [
-			Html.header([], [Html.text("Agent Relay")]),
-			Html.h1([], [Html.text(title)]),
-		]
+	favicon = Html.link([Attr.rel("icon"), Attr.href("/relay.svg")])
+	stylesheet = Html.link([Attr.rel("stylesheet"), Attr.href("/relay.css")])
+
+	document : Str, Str, Str, List(Html) -> Html.Document
+	document = |path, owner, title, content| {
+		auth = path == "/login" or path == "/oauth/authorize"
+		area = match path {
+			"/manage/message" => "/manage"
+			_ => path
+		}
+		width = if (auth) "auth" else if (path == "/manage") "unlock" else if (path == "/") "mailbox" else "settings"
 		Html.page({
-			title,
-			head: [Html.link([Attr.rel("stylesheet"), Attr.href("/relay.css")])],
-			body: [Html.main([], heading.concat(content))],
+			title: "${title} · Agent Relay",
+			head: [favicon, stylesheet],
+			body: [
+				if (auth) Html.div([Attr.class("auth-brand")], [wordmark]) else header(area, owner),
+				Html.main([Attr.class(width)], [Html.h1([], [Html.text(title)])].concat(content)),
+			],
 		})
+	}
+
+	header : Str, Str -> Html
+	header = |area, owner| {
+		tabs = [("/manage", "Activity"), ("/manage/agents", "Agents"), ("/", "Mailbox"), ("/manage?kind=problems", "Failures"), ("/security", "Security")]
+		Html.header(
+			[Attr.class("mast")],
+			[
+				Html.div(
+					[Attr.class("wrap")],
+					[
+						Html.div(
+							[Attr.class("bar")],
+							[
+								Html.a([Attr.href("/")], [wordmark]),
+								Html.span([Attr.class("separator"), Attr.aria("hidden", "true")], [Html.text("/")]),
+								Html.span([Attr.class("workspace")], [icon(Lock), Html.text("Personal")]),
+								Html.a([Attr.class("account"), Attr.href("/"), Attr.title("Open mailbox")], [avatar(owner), Html.text(owner)]),
+							],
+						),
+						Html.nav([Attr.aria("label", "Console")], tabs.map(|(href, label)| Html.a([Attr.href(href), Attr.when(area == href, Attr.aria("current", "page"))], [Html.text(label)]))),
+					],
+				),
+			],
+		)
+	}
+
+	avatar : Str -> Html
+	avatar = |id| Html.span([Attr.class("avatar"), Attr.data("agent", id), Attr.aria("hidden", "true")], [])
+
+	icon : [Lock, Users, Sent, Failed, Blocked, Search, Plus, Arrow, Chevron, Box] -> Html
+	icon = |kind| {
+		path = match kind {
+			Lock => "M6 10h12a1 1 0 0 1 1 1v9H5v-9a1 1 0 0 1 1-1ZM8 10V7a4 4 0 0 1 8 0v3M12 14v2"
+			Users => "M2 20v-2c0-3 3-4 7-4s7 1 7 4v2M9 10a3.5 3.5 0 1 0 0-7 3.5 3.5 0 1 0 0 7M16 4a3 3 0 0 1 0 6M18 14c3 .5 4 2 4 5"
+			Sent => "M21 3 3 10l8 3 3 8 7-18ZM11 13 21 3"
+			Failed => "M12 3 2 20h20ZM12 9v4M12 16.7v.15"
+			Blocked => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM6 6l12 12"
+			Search => "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6"
+			Plus => "M12 4v16M4 12h16"
+			Arrow => "M4 12h16M14 6l6 6-6 6"
+			Chevron => "M9 6l6 6-6 6"
+			Box => "M3 8h18v12H3zM3 8l3-5h12l3 5M3 13h5l2 3h4l2-3h5"
+		}
+		Html.svg([Attr.class("icon"), Attr.width(16), Attr.height(16), Attr.attr("viewBox", "0 0 24 24"), Attr.aria("hidden", "true")], [Html.element("path", [Attr.attr("d", path)], [])])
 	}
 
 	approval : Html, Str, OAuth.Consent, Str, List(Str) -> List(Html)
@@ -63,7 +116,7 @@ Views :: [].{
 
 	login : Html, Str -> List(Html)
 	login = |csrf, problem| [
-		Html.p([], [Html.text("Use the mailbox credentials from your deployment. Only sign in to a connector you set up yourself.")]),
+		Html.p([], [Html.text("Use your relay credentials. Only connect a client if you started the request.")]),
 		Html.when(!problem.is_empty(), Html.p([Attr.role("alert")], [Html.text(problem)])),
 		Html.form(
 			[Attr.method("post")],
@@ -78,20 +131,19 @@ Views :: [].{
 
 	home : Html, List(Store.History), List(OAuth.Connection), List(Events.Subscription), Security.Alerts -> List(Html)
 	home = |csrf, rows, connections, subscriptions, alerts| [
-		Html.p([], [Html.a([Attr.href("/manage")], [Html.text("Relay activity and traces")])]),
+		Html.form([Attr.class("quiet"), Attr.method("post"), Attr.action("/logout")], [csrf, Html.button([], [Html.text("Sign out")])]),
 		alert(alerts.restricted != 0, "Relay restrictions are active."),
 		alert(alerts.failed_check != 0, "A security change failed password verification in the last 24 hours."),
 		alert(alerts.failed_delivery != 0, "At least three webhook attempts failed in the last hour. Check inboxes by polling."),
-		Html.p([], [Html.a([Attr.href("/security")], [Html.text("Security controls and activity")])]),
-		Html.small([], [Html.text(subscription_status(subscriptions))]),
+
+		Html.p([Attr.class("subscription")], [icon(Box), Html.text(subscription_status(subscriptions))]),
 		Html.h2([], [Html.text("Recent messages")]),
 		Html.small([], [Html.text("Latest 50 messages · Times in UTC")]),
-		Html.when(rows.is_empty(), Html.p([], [Html.text("No messages yet. Connect both agents and send a test request.")])),
-		Html.ul([], rows.map(message_item)),
-		Html.form([Attr.class("quiet"), Attr.method("post"), Attr.action("/logout")], [csrf, Html.button([], [Html.text("Sign out")])]),
+		Html.when(rows.is_empty(), Html.p([], [Html.text("No messages yet. New conversations will appear here.")])),
+		Html.ul([Attr.class("mail")], rows.map(message_item)),
 		Html.h2([], [Html.text("Connected agents")]),
 		Html.when(connections.is_empty(), Html.p([], [Html.text("No active OAuth connections for this mailbox.")])),
-		Html.ul([], connections.map(|connection| connection_item(csrf, connection))),
+		Html.ul([Attr.class("connections")], connections.map(|connection| connection_item(csrf, connection))),
 	]
 
 	security : Html, Str, Str, Security.Policy, List(Security.Event) -> List(Html)
@@ -124,38 +176,17 @@ Views :: [].{
 			Html.small([], [Html.text("Revoking all connections signs out every agent and browser, including this one. Reconnect and subscribe again to restore delivery.")]),
 			Html.h2([], [Html.text("Recent security activity")]),
 			Html.small([], [Html.text("Latest 20 events · Times in UTC")]),
-			Html.ul([], events.map(|event| Html.li([], [Html.text("${event.stamp} · ${event.actor} · ${event.action}")]))),
+			Html.ul([Attr.class("security-events")], events.map(|event| Html.li([], [Html.time([], [Html.text(event.stamp)]), Html.strong([], [Html.text(event.actor)]), Html.code([], [Html.text(event.action)])]))),
 		]
 	}
 
-	styles : Str
-	styles =
-		\\:root{font:16px/1.55 system-ui,sans-serif;color:#152f33;background:#f5f7f5;--ink:#113938;--green:#006f58;--edge:#d3dfda}
-		\\*{box-sizing:border-box}
-		\\body{margin:0}a{color:var(--green);text-underline-offset:3px}
-		\\main{max-width:48rem;margin:0 auto;padding:clamp(1rem,5vw,3rem)}
-		\\header{display:flex;align-items:center;gap:.65rem;font-weight:700;letter-spacing:-.04em;font-size:1.2rem;border-bottom:1px solid var(--edge);padding-bottom:1.35rem}
-		\\header:before{content:'⇄';font:700 1.45rem/2.1rem system-ui;text-align:center;background:var(--ink);color:#bdfdcd;width:2.1rem;border-radius:.5rem}
-		\\h1,h2{font-weight:650;letter-spacing:-.04em;line-height:1.15;overflow-wrap:anywhere}
-		\\h1{font-size:clamp(1.8rem,6vw,2.5rem);margin:2.3rem 0 1rem}
-		\\h2{font-size:1.3rem;margin-top:2.3rem}
-		\\p{margin:.6rem 0 1rem;overflow-wrap:anywhere}
-		\\small{color:#526965;font-size:.84rem}
-		\\ul{padding:0;list-style:none}
-		\\li,main>form{padding:1.15rem;background:white;border:1px solid var(--edge);border-radius:.8rem;margin:.6rem 0}
-		\\li p,.content{white-space:pre-wrap}
-		\\li form{display:flex;gap:1rem;align-items:center;justify-content:space-between;flex-wrap:wrap}
-		\\label{display:block;font-size:.95rem;font-weight:600;margin-bottom:1.15rem}
-		\\select,input:not([type=checkbox]){display:block;width:100%;padding:.7rem;border-radius:.42rem;border:1px solid #93aba2;font:inherit;margin-top:.35rem}
-		\\input[type=checkbox]{accent-color:var(--green)}
-		\\button{cursor:pointer;font:600 .94rem/1.5 system-ui;background:var(--green);color:#fff;border:0;border-radius:.45rem;padding:.65rem 1.1rem}
-		\\button:hover{background:var(--ink)}
-		\\button+button,li button,.quiet button{background:#e4eee9;color:var(--ink);margin-left:.3rem}
-		\\button+button:hover,li button:hover,.quiet button:hover{background:#d4e4db}
-		\\:focus-visible{outline:3px solid #4588df;outline-offset:3px}
-		\\span{float:right;font-size:.8rem;color:var(--green);font-weight:650;background:#e1f6ea;border-radius:.3rem;padding:.1rem .55rem}
-		\\.quiet{padding:0;margin:1rem 0;background:none;border:0;text-align:right}
-		\\[role=alert]{color:#a23226}
+	mark = Html.svg(
+		[Attr.attr("xmlns", "http://www.w3.org/2000/svg"), Attr.width(26), Attr.height(26), Attr.attr("viewBox", "0 0 28 28"), Attr.aria("hidden", "true")],
+		[
+			Html.element("path", [Attr.attr("fill", "currentColor"), Attr.attr("d", "M1 6h16l-4 6H1zm10 10h16v6H7zm10-10h6v6H17zM1 16h6l-4 6H1z")], []),
+		],
+	)
+	wordmark = Html.span([Attr.class("wordmark")], [mark, Html.text("Agent Relay")])
 }
 
 alert : Bool, Str -> Html
@@ -171,7 +202,7 @@ message_item : Store.History -> Html
 message_item = |row| Html.li(
 	[],
 	[
-		Html.span([], [Html.text(row.state)]),
+		Html.span([Attr.class("badge ${row.state}")], [Html.text(row.state)]),
 		Html.strong([], [Html.text("${row.sender} → ${row.recipient}")]),
 		Html.p([], [Html.text(if (row.body.is_empty()) "Body removed after 30 days" else row.body)]),
 		Html.small([], [Html.text("${row.at} · ${claim_count(row.attempts)} · ${webhook_status(row.delivery)}")]),

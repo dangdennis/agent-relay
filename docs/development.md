@@ -26,6 +26,12 @@ The local service listens on loopback. Hosted assistants need a [public HTTPS de
 
 This nightly's downloader can fail on networks requiring an HTTPS proxy. If needed, download the exact `HASH.tar.zst` from the failing URL with a proxy-aware client, then run `roc unbundle HASH.tar.zst` in `${XDG_CACHE_HOME:-$HOME/.cache}/roc/packages`. Keep the published filename so Roc verifies its hash. Repeat for missing transitive packages and re-run setup.
 
+## Console assets
+
+Web.roc embeds [assets](../assets) at compile time. Rebuild after edits. Keep the Docker build context and [asset checks](../tests/smoke.py) in sync. Serve all assets from the relay origin. The console follows Geist's [typography](https://vercel.com/geist/typography), [color roles](https://vercel.com/geist/colors) and [surface guidance](https://vercel.com/geist/materials). Keep status labels readable in light and dark modes, and test the directory, installation and timeline on narrow screens.
+
+The Latin variable fonts are the normal weight-axis WOFF2 files from `@fontsource-variable/geist` and `@fontsource-variable/geist-mono` 6.0.2. Keep [the SIL Open Font License](../assets/OFL.txt) with the binaries and runtime image. No Node build or external font service is required.
+
 ## Edit and verify
 
 ```sh
@@ -62,7 +68,8 @@ Python runs only in tests. The smoke suite first checks the production binary re
 | [RegistrySchema.roc](../RegistrySchema.roc) and [Registry.roc](../Registry.roc) | Migration 11, lifecycle, permissions and the owner directory |
 | [Enrollment.roc](../Enrollment.roc), [Probe.roc](../Probe.roc) and [AgentsPage.roc](../AgentsPage.roc) | Delegated OAuth consent, synthetic inbox and installation wizard |
 | [Security.roc](../Security.roc) | Mailbox pairing, write authorization, owner controls, revocation and security events |
-| [Views.roc](../Views.roc) | Page layout, login, OAuth consent, mailbox status and CSS |
+| [Views.roc](../Views.roc) | Page layout, navigation, login, OAuth consent and mailbox status |
+| [assets](../assets) | Shared styles, live updates, Geist fonts and license |
 | [Mailbox.roc](../Mailbox.roc) | MCP discovery, scope filtering, required arguments and conversion to typed mutations |
 | [Store.roc](../Store.roc) | Participant reads, leases, atomic writes, budgets, replay receipts and body retention |
 | [Journal.roc](../Journal.roc) | Immutable migration 10, historical metadata and state triggers |

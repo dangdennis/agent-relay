@@ -1,4 +1,9 @@
 # Adapted from Rook v0.3.0 examples/agents/Web.roc, UPL-1.0.
+import "assets/activity.js" as activity_script : Str
+import "assets/relay.css" as relay_css : Str
+import "assets/activity.css" as activity_css : Str
+import "assets/geist.woff2" as geist : List(U8)
+import "assets/geist-mono.woff2" as mono : List(U8)
 import pf.Sqlite
 import rook.App
 import rook.Attr
@@ -157,14 +162,17 @@ login! = |ctx, req| {
 
 pages : List(Route.Action(Web.Context, Res, Route.Errors([])))
 pages = [
-	Route.get("/activity.css").handle(|_| Ok(Res.text(Dashboard.styles).with_content_type("text/css; charset=utf-8"))),
-	Route.get("/activity.js").handle(|_| Ok(Res.text(Dashboard.script).with_content_type("text/javascript; charset=utf-8"))),
+	Route.get("/activity.css").handle(|_| Ok(Res.text(activity_css).with_content_type("text/css; charset=utf-8"))),
+	Route.get("/activity.js").handle(|_| Ok(Res.text(activity_script).with_content_type("text/javascript; charset=utf-8"))),
 	Route.get("/manage").handle(signed_in(manage!)),
 	Route.get("/manage/agents").handle(signed_in(manage!)),
 	Route.post("/manage/agents").handle(signed_in(manage!)),
 	Route.get("/manage/events").handle(signed_in(manage!)),
 	Route.get("/manage/message").handle(signed_in(manage!)),
-	Route.get("/relay.css").handle(|_| Ok(Res.text("${Views.styles}\n${AgentsPage.styles}").with_content_type("text/css; charset=utf-8"))),
+	Route.get("/relay.svg").handle(|_| Ok(Res.text(Html.render(Views.mark)).with_content_type("image/svg+xml"))),
+	Route.get("/geist.woff2").handle(|_| Ok(Res.bytes("font/woff2", geist).add_header("Cache-Control", "public, max-age=86400"))),
+	Route.get("/geist-mono.woff2").handle(|_| Ok(Res.bytes("font/woff2", mono).add_header("Cache-Control", "public, max-age=86400"))),
+	Route.get("/relay.css").handle(|_| Ok(Res.text(relay_css).with_content_type("text/css; charset=utf-8"))),
 	Route.post("/logout").handle(
 		|i| {
 			for account in i.context.accounts {
@@ -219,11 +227,11 @@ disconnect! = |req, ctx, login| {
 	Ok(Res.redirect("/"))
 }
 
-page : Req, Web.Context, { title : Str, status : Status }, (Html -> List(Html)) -> Answer
-page = |req, ctx, { title, status }, body| {
+page : Req, Web.Context, { title : Str, status : Status, owner : Str }, (Html -> List(Html)) -> Answer
+page = |req, ctx, { title, status, owner }, body| {
 	session = ctx.site.session()
 	(token, kept) = Csrf.token(req, Session.load(req, session), ctx.csrf) ? |_| Unavailable
-	document = Views.document(title, body(Csrf.hidden_input(token)))
+	document = Views.document(req.path(), owner, title, body(Csrf.hidden_input(token)))
 	bound = if req.path() == "/oauth/authorize" and req.method() == GET {
 		kept.insert("consent", Codec.sha256_hex(req.target().to_utf8()))
 	} else {
@@ -236,7 +244,7 @@ login_page : Req, Web.Context, { status : Status, problem : Str } -> Answer
 login_page = |req, ctx, { status, problem }| page(
 	req,
 	ctx,
-	{ title: "Sign in to a mailbox", status },
+	{ owner: "", title: "Sign in to a mailbox", status },
 	|csrf| Views.login(csrf, problem),
 )
 
@@ -262,7 +270,7 @@ home! = |req, ctx, login| {
 	page(
 		req,
 		ctx,
-		{ title: "${login.owner()} mailbox", status: 200 },
+		{ owner: login.owner(), title: "${login.owner()} mailbox", status: 200 },
 		|csrf| Views.home(csrf, rows, connections, subscriptions, alerts),
 	)
 }
@@ -270,13 +278,13 @@ home! = |req, ctx, login| {
 consent_page! : Req, Web.Context, Logins.Login, Str => Answer
 consent_page! = |req, ctx, login, problem| match OAuth.consent!(ctx.agents, req) {
 	Err(Unavailable) => Err(Unavailable)
-	Err(Refused(reason)) => page(req, ctx, { title: "This agent cannot connect", status: 400 }, |_| [Html.p([], [Html.text(reason)])])
+	Err(Refused(reason)) => page(req, ctx, { owner: login.owner(), title: "This agent cannot connect", status: 400 }, |_| [Html.p([], [Html.text(reason)])])
 	Ok(consent) => {
 		pending = Enrollment.pending!(ctx.db, session_digest(req, ctx))?
 		page(
 			req,
 			ctx,
-			{ title: "Connect ${consent.client_name()}?", status: if (problem.is_empty()) 200 else 422 },
+			{ owner: login.owner(), title: "Connect ${consent.client_name()}?", status: if (problem.is_empty()) 200 else 422 },
 			|csrf| Views.approval(csrf, login.owner(), consent, problem, pending),
 		)
 	}
@@ -330,7 +338,7 @@ security_page! = |req, ctx, login| {
 	policy = Security.policy!(conn) ? |_| Unavailable
 	events = Security.recent!(conn) ? |_| Unavailable
 	peer = Security.peer(login.owner()) ? |_| Unavailable
-	page(req, ctx, { title: "Relay security", status: 200 }, |csrf| Views.security(csrf, login.owner(), peer, policy, events))
+	page(req, ctx, { owner: login.owner(), title: "Relay security", status: 200 }, |csrf| Views.security(csrf, login.owner(), peer, policy, events))
 }
 
 control! : Req, Web.Context, Logins.Login => Answer
@@ -349,7 +357,7 @@ control! = |req, ctx, login| {
 		Blocked(wait) => return Ok(Res.too_many_requests(wait))
 	}
 	action = form.get("action") ?? ""
-	if action == "activity" {
+	if action == "activity" or action == "agents" or action == "failures" {
 		config = ctx.site.session()
 		now = req.time() ? |_| Unavailable
 		session = Session.load(req, config).insert("activity_until", (now.to_unix_seconds() + 600).to_str())
@@ -357,7 +365,12 @@ control! = |req, ctx, login| {
 			SQLite.pool(ctx.db),
 			{ actor: actor },
 		) ? |_| Unavailable
-		return Session.save(Res.redirect("/manage").no_store(), session, config).map_err(|_| Unavailable)
+		redirect = match action {
+			"agents" => Res.redirect("/manage/agents")
+			"failures" => Res.redirect("/manage?kind=problems")
+			_ => Res.redirect("/manage")
+		}
+		return Session.save(redirect.no_store(), session, config).map_err(|_| Unavailable)
 	}
 	match Security.change!(ctx.db, actor, action) {
 		Ok(SessionsRevoked) => Ok(Res.redirect("/login").no_store())
@@ -376,10 +389,11 @@ manage! = |req, ctx, login| {
 	until = I64.from_str(session.get("activity_until") ?? "") ?? 0
 	peer = Security.peer(login.owner()) ? |_| Unavailable
 	if until <= now.to_unix_seconds() {
-		if req.path() != "/manage" {
-			return Ok(Res.forbidden().no_store())
+		return match req.path() {
+			"/manage/agents" if req.method() == GET => page(req, ctx, { owner: login.owner(), title: "Manage agents", status: 403 }, |csrf| Dashboard.unlock(csrf, peer, Directory))
+			"/manage" => page(req, ctx, { owner: login.owner(), title: "Relay activity", status: 200 }, |csrf| Dashboard.unlock(csrf, peer, if (req.query("kind") == Ok("problems")) Failures else Overview))
+			_ => Ok(Res.forbidden().no_store())
 		}
-		return page(req, ctx, { title: "Relay activity", status: 200 }, |csrf| Dashboard.unlock(csrf, peer))
 	}
 	match req.path() {
 		"/manage/agents" => directory!(req, ctx, login)
@@ -389,12 +403,12 @@ manage! = |req, ctx, login| {
 			found = Store.inspect!(ctx.db, ctx.vault, login.owner(), req.query("id") ?? "", trace) ? |_| Unavailable
 			match found {
 				None => Ok(Res.not_found().no_store())
-				Some(msg) => page(req, ctx, { title: "Message inspector", status: 200 }, |_| Dashboard.inspect(msg, trace))
+				Some(msg) => page(req, ctx, { owner: login.owner(), title: "Message inspector", status: 200 }, |_| Dashboard.inspect(msg, trace))
 			}
 		}
 		_ => {
 			data = Activity.load!(ctx.db, Activity.filters(req)) ? |_| Unavailable
-			Ok(Html.document_response(Dashboard.page(data)).no_store())
+			Ok(Html.document_response(Dashboard.page(data, login.owner())).no_store())
 		}
 	}
 }
@@ -408,7 +422,7 @@ directory! = |req, ctx, login| {
 		match Registry.change!(ctx.db, { actor: login.owner(), session: session_digest(req, ctx) }, req.form()?) {
 			Ok(change) if change.secret.is_empty() => return Ok(Res.redirect(LocalUrl.parse("/manage/agents?id=${change.id}") ?? "/manage/agents").no_store())
 			Ok(change) => change
-			Err(Invalid(reason)) => return page(req, ctx, { title: "Check agent settings", status: 422 }, |_| [Html.p([], [Html.text(reason)]), Html.a([Attr.href("/manage/agents")], [Html.text("Return to agents")])])
+			Err(Invalid(reason)) => return page(req, ctx, { owner: login.owner(), title: "Check agent settings", status: 422 }, |_| [Html.p([], [Html.text(reason)]), Html.a([Attr.href("/manage/agents")], [Html.text("Return to agents")])])
 			Err(Storage) => return Err(Unavailable)
 		}
 	} else {
@@ -418,11 +432,11 @@ directory! = |req, ctx, login| {
 	if !selection.id.is_empty() {
 		match agents.find_first(|a| a.id == selection.id) {
 			Err(_) => Ok(Res.not_found().no_store())
-			Ok(a) => page(req, ctx, { title: a.name, status: 200 }, |csrf| AgentsPage.detail(csrf, agents, a, ctx.origin.to_str(), selection.secret))
+			Ok(a) => page(req, ctx, { owner: login.owner(), title: a.name, status: 200 }, |csrf| AgentsPage.detail(csrf, agents, a, ctx.origin.to_str(), selection.secret))
 		}
 	} else if req.query("install") == Ok("1") {
-		page(req, ctx, { title: "Install agent", status: 200 }, |csrf| AgentsPage.install(csrf, agents))
+		page(req, ctx, { owner: login.owner(), title: "Install agent", status: 200 }, |csrf| AgentsPage.install(csrf, agents))
 	} else {
-		page(req, ctx, { title: "Agents", status: 200 }, |_| AgentsPage.index(agents))
+		page(req, ctx, { owner: login.owner(), title: "Agents", status: 200 }, |_| AgentsPage.index(agents))
 	}
 }

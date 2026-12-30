@@ -462,7 +462,8 @@ def check_review(dot, duet):
     assert call(duet, "list_inbox")["messages"] == []
     assert call(dot, "get_thread", thread=msg["thread"])["messages"][0]["state"] == "review"
     page = console("duet")
-    assert "<span>review</span>" in page and "<script>test</script>" not in page
+    assert '<span class="badge review">review</span>' in page
+    assert "&lt;script&gt;test&lt;/script&gt;" in page and "<script>test</script>" not in page
 
 
 def check_budget(dot, duet):
@@ -892,8 +893,21 @@ def wait_for_deferred_job(db):
     assert db.execute("SELECT count(*) FROM delivery_attempts").fetchone() == (0,)
 
 
+def check_assets():
+    css = http("/relay.css")[0]
+    assert "@font-face" in css and "https://" not in css
+    assert "<svg" in http("/relay.svg")[0]
+    for font in ("geist", "geist-mono"):
+        with closing(HTTPConnection("127.0.0.1", port, timeout=10)) as client:
+            client.request("GET", f"/{font}.woff2")
+            response = client.getresponse()
+            assert response.status == 200 and response.getheader("Content-Type") == "font/woff2"
+            assert response.read() == Path(f"assets/{font}.woff2").read_bytes()
+
+
 def check_dashboard(binary):
     with running(binary):
+        check_assets()
         dot = authorize("dot")[1]["access_token"]
         duet = authorize("duet")[1]["access_token"]
         msg = call(dot, "send_message", recipient="duet", key="inspect", body="<b>private marker</b>")
@@ -918,6 +932,13 @@ def check_dashboard(binary):
         page = http("/manage", cookie=elevated)[0]
         assert "Message flow" in page and "message.sent" in page and "message.received" in page
         assert trace in page and "private marker" not in page
+        assert 'aria-current="page"' in page and "Event volume" in page
+        for window in ("hour", "day", "week", "all"):
+            chart = http("/manage?window=" + window, cookie=elevated)[0]
+            counts = re.findall(r'title="[^"]+ UTC · (\d+) events?"', chart)
+            assert len(counts) == 36 and "0" in counts
+            with database() as db:
+                assert sum(map(int, counts)) == db.execute("SELECT count(*) FROM relay_events").fetchone()[0]
         first = http("/manage/events", cookie=elevated)[0]
         assert re.fullmatch(r"event: activity\nid: (\d+)\nretry: 5000\ndata: \1\n\n", first)
         cursor = re.search(r"id: (\d+)", first)[1]
@@ -1067,9 +1088,10 @@ def check_traces(fixture):
 
 
 def elevated_browser():
-    page, cookie = http("/manage", cookie=sessions["dot"])
+    page, cookie = http("/manage/agents", cookie=sessions["dot"], status=(403,))
+    assert "Open agents" in page and "Install agent" not in page
     _, elevated = http(
-        "/security", dict(action="activity", password=env["DUET_PASSWORD"], _csrf=csrf(page)),
+        "/security", dict(action="agents", password=env["DUET_PASSWORD"], _csrf=csrf(page)),
         form=True, cookie=cookie or sessions["dot"], status=(303,),
     )
     return elevated
@@ -1135,7 +1157,6 @@ def check_registry(binary, fixture):
         private = call(dot, "send_message", recipient="duet", body="Private", key="original")
         path = "/manage/agents"
         http(path, token=dot, status=(303,))
-        http(path, cookie=sessions["dot"], status=(403,))
         browser = elevated_browser()
         index = http(path, cookie=browser)[0]
         assert "Dot" in index and "Duet" in index and "Install agent" in index
@@ -1163,6 +1184,7 @@ def check_registry(binary, fixture):
         change("register", 422, **dict(profile, direction="invalid"))
         page = change("register", 200, **profile)
         assert "&lt;Atlas&gt;" in page and base + "/mcp" in page and "<Atlas>" not in page
+        assert "Stop unless self is atlas and status is testing" in page
         raw = code(page)
         change("register", 422, **profile)
         change("activate", 422)

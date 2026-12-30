@@ -1,13 +1,18 @@
 import rook.Attr
 import rook.Html
 import Registry
+import Views
 
 AgentsPage :: [].{
 	index : List(Registry.Agent) -> List(Html)
 	index = |agents| [
-		back("/manage", "Relay activity"),
-		p("Manage relay access. A valid connection can be idle. Last use records an authenticated request in UTC."),
-		Html.a([Attr.class("primary"), Attr.href("/manage/agents?install=1")], [t("＋  Install agent")]),
+		Html.div(
+			[Attr.class("directory-title")],
+			[
+				p("Manage access, connections and delivery. Last use shows the latest authenticated request in UTC."),
+				Html.a([Attr.class("primary"), Attr.href("/manage/agents?install=1")], [Views.icon(Plus), t("Install agent")]),
+			],
+		),
 		Html.ul([Attr.class("agents")], agents.map(card)),
 	]
 
@@ -16,7 +21,7 @@ AgentsPage :: [].{
 		back("/manage/agents", "All agents"),
 		p("Start in an isolated test inbox. You decide when to open the selected routes."),
 		Html.form(
-			[Attr.method("post"), Attr.action("/manage/agents")],
+			[Attr.class("wizard"), Attr.method("post"), Attr.action("/manage/agents")],
 			[
 				csrf,
 				group(
@@ -92,19 +97,6 @@ AgentsPage :: [].{
 		])
 	}
 
-	styles =
-		\\.agents li,details{background:white;border:1px solid var(--edge);border-radius:.8rem;padding:1.1rem;margin:.8rem 0;overflow-wrap:anywhere}
-		\\.agents a,summary{font-weight:650;font-size:1.08rem;cursor:pointer;color:var(--ink)}
-		\\.agents p{margin:.3rem 0}.agents small,fieldset small{display:block}
-		\\fieldset{border:0;border-top:1px solid var(--edge);margin:0 0 1.4rem;padding:1rem 0 0;min-width:0}
-		\\legend{font-weight:650;padding-right:1rem;color:var(--green)}
-		\\fieldset small{margin:-.5rem 0 1rem}
-		\\dl{display:grid;grid-template-columns:44% 1fr;gap:.4rem;font-size:.94rem}
-		\\dt{color:#526965}dd{margin:0;font-weight:600;overflow-wrap:anywhere}
-		\\.primary{display:inline-block;text-decoration:none;background:var(--ink);color:white;padding:.65rem 1rem;border-radius:.5rem;font-weight:600}
-		\\.danger{background:#993c2a}.secret,code{overflow-wrap:anywhere;user-select:all}
-		\\.secret{display:block;background:#e1f6ea;border:1px solid #9fcdb3;padding:1rem;border-radius:.5rem;font-size:1rem}
-		\\details form{margin-top:1rem}summary{font-size:1rem}
 }
 
 t = Html.text
@@ -166,10 +158,29 @@ card : Registry.Agent -> Html
 card = |a| Html.li(
 	[],
 	[
-		Html.span([], [t(a.status)]),
-		Html.a([Attr.href("/manage/agents?id=${a.id}")], [t(a.name)]),
-		p("${a.id}  ·  ${a.provider}  ·  MCP / ${a.transport}"),
-		small("${a.connections.to_str()} live grants  ·  ${a.callbacks.to_str()} callbacks  ·  Last use ${if (a.seen.is_empty()) "never" else a.seen}"),
+		Html.a(
+			[Attr.href("/manage/agents?id=${a.id}")],
+			[
+				Views.avatar(a.id),
+				Html.div(
+					[Attr.class("identity")],
+					[
+						Html.strong([], [t(a.name)]),
+						Html.code([], [t(a.id)]),
+					],
+				),
+				Html.span([Attr.class("badge ${a.status}")], [t(a.status)]),
+				Views.icon(Chevron),
+			],
+		),
+		Html.div(
+			[Attr.class("agent-meta")],
+			[
+				Html.span([], [t("${a.provider} · MCP / ${a.transport}")]),
+				small("Live grants ${a.connections.to_str()} · Callbacks ${a.callbacks.to_str()}"),
+				small("Last use ${if (a.seen.is_empty()) "never" else a.seen}"),
+			],
+		),
 	],
 )
 
@@ -199,7 +210,8 @@ connection = |csrf, a, origin, secret| {
 		Html.code([], [t("${origin}/mcp")]),
 		p("Use OAuth with PKCE (S256), mail:read and mail:write. On the relay consent page verify the client and destination. Select ${a.id} and enter the code. If there is no new agent form, cancel and return to the same browser session."),
 		h("6   Test delivery"),
-		p("Ask the client to call list_agents and check for ${a.id}. Call list_inbox, claim_message, then acknowledge_message with the returned ID and lease. Use a fresh key per operation and keep it for retries."),
+		p("Select the relay in the client and use this test prompt. Confirm only the test actions it describes."),
+		Html.p([Attr.class("prompt")], [t("Call list_agents. Stop unless self is ${a.id} and status is testing. Call list_inbox. Only for the synthetic relay test item, call claim_message and then acknowledge_message using the returned ID and lease. Use a distinct key per step and reuse it for retries. Report only success or the step that failed.")]),
 		Html.when(a.transport == "push", p("Subscribe to inbox events from this client. The relay must verify the signed callback. Keep polling as a fallback.")),
 		facts([("Authenticated", step(!a.authenticated.is_empty())), ("Test retrieved", step(a.retrieved == 1)), ("Claimed", step(a.claimed == 1)), ("Acknowledged", step(!a.verified.is_empty()))]),
 		Html.a([Attr.href("/manage/agents?id=${a.id}")], [t("Refresh test status")]),
