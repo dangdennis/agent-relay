@@ -29,6 +29,7 @@ import sql.Migrate
 import sql.SQLite
 import Mailbox
 import Store
+import Vault
 import Views
 import Events
 import jobs.Runner
@@ -39,6 +40,7 @@ Web :: [].{
 
 	Context : {
 		db : Sqlite.Db,
+		vault : Vault,
 		site : Deployment,
 		csrf : Csrf.Config,
 		accounts : List(Auth),
@@ -47,10 +49,10 @@ Web :: [].{
 		callback : Webhook,
 	}
 
-	Settings : { callback : Webhook, local : Bool, file : Str, origin : Origin, keys : KeyRing, users : List({ name : Str, password : Password }) }
+	Settings : { vault_keys : Vault.Keys, callback : Webhook, local : Bool, file : Str, origin : Origin, keys : KeyRing, users : List({ name : Str, password : Password }) }
 
 	init! : Settings => Try(Context, [Exit(I64), Fail(Str)])
-	init! = |{ file, origin, keys, users, local, callback }| {
+	init! = |{ vault_keys, file, origin, keys, users, local, callback }| {
 		db = SQLite.open!(file, Wal) ? |_| Fail("cannot open ${file}")
 		Migrate.apply!(
 			db,
@@ -62,9 +64,11 @@ Web :: [].{
 				{ version: 5, statements: Jobs.schema },
 				{ version: 6, statements: Events.schema },
 				{ version: 7, statements: Store.retention_schema },
+				{ version: 8, statements: Vault.schema },
 			],
 		) ? |_| Fail("cannot migrate ${file}")
 		SQLite.query(Store.redact_sql).execute!(SQLite.pool(db), {}) ? |_| Fail("cannot apply message retention")
+		vault = Vault.open!(db, vault_keys) ? |_| Fail("cannot open message vault")
 		site = if local {
 			Deployment.local({ keys, csp: Csp.same_origin })
 		} else {
@@ -92,14 +96,14 @@ Web :: [].{
 		csrf = { ..Csrf.config(site.session()), exempt: OAuth.csrf_exempt.append("/mcp") }
 		schedules = [{ name: "retention", stage: "retention", every: Duration.minutes(15), input: "" }]
 		runner = Runner.start!({ ..Runner.defaults, every: Duration.seconds(15), schedules }) ? |_| Fail("job runner start failed")
-		Ok({ db, site, csrf, accounts: $accounts, agents, runner, callback })
+		Ok({ db, vault, site, csrf, accounts: $accounts, agents, runner, callback })
 	}
 
 	routes = Route.registry(
 		Layer.public(pages)
 			.concat(Layer.public(OAuth.routes(|ctx| ctx.agents)))
 
-			.concat(OAuth.require(|ctx| ctx.agents, |ctx, access| Ok({ scopes: access.scopes(), callback: ctx.callback, db: ctx.db, owner: access.owner(), grant: access.id() })).routes([agent_endpoint])),
+			.concat(OAuth.require(|ctx| ctx.agents, |ctx, access| Ok({ scopes: access.scopes(), callback: ctx.callback, db: ctx.db, vault: ctx.vault, owner: access.owner(), grant: access.id() })).routes([agent_endpoint])),
 	)
 
 	web = App.bind(routes)
@@ -210,7 +214,7 @@ sign_in! = |req, ctx, submitted| {
 
 home! : Req, Web.Context, Logins.Login => Answer
 home! = |req, ctx, login| {
-	rows = Store.history!(ctx.db, login.owner()) ? |_| Unavailable
+	rows = Store.history!(ctx.db, ctx.vault, login.owner()) ? |_| Unavailable
 	subscriptions = Events.active!(SQLite.pool(ctx.db), login.owner()) ? |_| Unavailable
 	connections = OAuth.connections!(ctx.agents, login, req.time() ? |_| Unavailable)?
 	page(

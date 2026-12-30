@@ -38,8 +38,8 @@ if [ ! -f credentials.json ]; then
         echo "Restore build/local/credentials.json or move build/local aside first." >&2
         exit 1
     fi
-    printf '{\n  "DOT_PASSWORD":"%s",\n  "DUET_PASSWORD":"%s",\n  "SECRET_KEY":"%s",\n  "WEBHOOK_ENCRYPTION_KEY":"%s"\n}\n' \
-        "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > credentials.json
+    printf '{\n  "DOT_PASSWORD":"%s",\n  "DUET_PASSWORD":"%s",\n  "SECRET_KEY":"%s",\n  "WEBHOOK_ENCRYPTION_KEY":"%s",\n  "MESSAGE_ENCRYPTION_KEY":"%s"\n}\n' \
+        "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > credentials.json
 fi
 '''
 

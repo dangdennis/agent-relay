@@ -12,6 +12,7 @@ app [Context, program] {
 }
 
 import pf.Env
+import Vault
 import rook.Origin
 import rook.Password
 import serve.Local
@@ -49,6 +50,7 @@ program = Serve.program({
 		file = if (local) (Env.var_str!("RELAY_DB") ?? "relay.sqlite3") else "/data/relay.sqlite3"
 		encryption_key = Env.var_str!("WEBHOOK_ENCRYPTION_KEY") ? |_| Fail("missing callback encryption key")
 		callback = Webhook.new({ encryption_key: encryption_key }) ? |_| Fail("invalid callback encryption key")
-		Web.init!({ file, origin, keys, users, local, callback })
+		vault_keys = Vault.config(encryption_key, Env.var_str!("MESSAGE_ENCRYPTION_KEY") ?? "", Env.var_str!("MESSAGE_ENCRYPTION_KEY_PREVIOUS") ?? "") ? |_| Fail("invalid message wrapping keys")
+		Web.init!({ vault_keys, file, origin, keys, users, local, callback })
 	},
 })
