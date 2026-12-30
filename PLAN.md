@@ -1,5 +1,7 @@
 # Agent Relay implementation plan
 
+For the v2 proposal, start with the [repository review](docs/v2-review.md) and [migration plan](docs/v2-plan.md). The milestones below describe the original two-agent rollout.
+
 Build one private mailbox service per owner. Begin with two independently authorized agent connections. Preserve the calendar as the scheduling authority and the spreadsheet as the structured tracker. Keep scheduling, planning, inference and Google credentials outside this process.
 
 ## Decision and feasibility

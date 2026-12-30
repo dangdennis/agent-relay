@@ -1,4 +1,5 @@
 import Vault
+import Audit
 import Security
 import auth.Token
 import pf.Sqlite
@@ -42,9 +43,18 @@ Store :: [].{
 
 	history! : Sqlite.Db, Vault, Str => Try(List(History), [Storage])
 	history! = |db, vault, owner| {
-		rows : List(History)
-		rows = SQLite.query(history_sql).all!(SQLite.pool(db), { owner, cap: 50.I64 }) ? |_| Storage
-		decrypt!(vault, rows)
+		SQLite.transaction_with!(
+			db,
+			|_| Storage,
+			|tx| {
+				conn = SQLite.within(tx)
+				rows : List(History)
+				rows = SQLite.query(history_sql).all!(conn, { owner, cap: 50.I64 }) ? |_| Storage
+				clear = decrypt!(vault, rows)?
+				Audit.disclose!(conn, owner, "console", rows.map(|row| row.id))?
+				Ok(clear)
+			},
+		)
 	}
 
 	history_sql =
@@ -55,21 +65,55 @@ Store :: [].{
 		\\        '') AS delivery
 		\\FROM messages m WHERE m.sender=:owner OR m.recipient=:owner ORDER BY m.rowid DESC LIMIT :cap
 
-	inbox! : Sqlite.Db, Vault, Str => Try(List(Message), [Storage])
-	inbox! = |db, vault, owner| {
-		rows : List(Message)
-		rows = SQLite.query(inbox_sql).all!(SQLite.pool(db), { owner, cap: 10.I64 }) ? |_| Storage
-		decrypt!(vault, rows)
-	}
+	read! : Sqlite.Db, Vault, Security.Grant, [Inbox, Thread(Str)] => Try(List(Message), Error)
+	read! = |db, vault, actor, what| SQLite.transaction_with!(
+		db,
+		|_| Storage,
+		|tx| {
+			owner = actor.owner
+			conn = SQLite.within(tx)
+			active : I64
+			active = SQLite.query("SELECT count(*) FROM relay_grants WHERE id=:grant AND owner=:owner AND expires>unixepoch() AND suspended=0").one!(conn, actor) ? |_| Storage
+			if active != 1 {
+				return Err(Refused("disabled", "Mailbox access disabled."))
+			}
+			output : (Str, List(Message))
+			output = match what {
+				Inbox => ("list_inbox", SQLite.query(inbox_sql).all!(conn, { owner, cap: 10.I64 }) ? |_| Storage)
+				Thread(thread) => ("get_thread", SQLite.query(thread_sql).all!(conn, { owner, thread }) ? |_| Storage)
+			}
+			(operation, rows) = output
+			clear = decrypt!(vault, rows)?
 
-	thread! : Sqlite.Db, Vault, Str, Str => Try(List(Message), [Storage])
-	thread! = |db, vault, owner, thread| {
-		rows : List(Message)
-		rows = SQLite.query(thread_sql).all!(SQLite.pool(db), { owner, thread }) ? |_| Storage
-		decrypt!(vault, rows)
-	}
+			Audit.decision!(conn, owner, operation, Granted)?
+			Audit.disclose!(conn, owner, operation, rows.map(|row| row.id))?
+			Ok(clear)
+		},
+	)
 
-	Error : [Storage, Refused(Str)]
+	Inspection : { message : Message, delivery : Str, policy : Str }
+
+	inspect! : Sqlite.Db, Vault, Str, Str, Str => Try([Some(Inspection), None], [Storage])
+	inspect! = |db, vault, owner, id, trace| SQLite.transaction_with!(
+		db,
+		|_| Storage,
+		|tx| {
+			conn = SQLite.within(tx)
+			rows : List(Message)
+			rows = SQLite.query(inspect_sql).all!(conn, { owner, id, trace }) ? |_| Storage
+			match decrypt!(vault, rows)?.first() {
+				Err(_) => Ok(None)
+				Ok(msg) => {
+					Audit.disclose!(conn, owner, "console", [msg.id])?
+					evidence : { delivery : Str, policy : Str }
+					evidence = SQLite.query(evidence_sql).one!(conn, { id: id }) ? |_| Storage
+					Ok(Some({ message: msg, delivery: evidence.delivery, policy: evidence.policy }))
+				}
+			}
+		},
+	)
+
+	Error : [Storage, Refused(Str, Str)]
 	Mutation : [Send(Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
 
 	write! : Sqlite.Db, Vault, Security.Grant, Str, Str, Mutation => Try(JsonValue, Error)
@@ -83,10 +127,10 @@ Store :: [].{
 			Acknowledge(message, token) => ("acknowledge_message", "", "", message, token)
 		}
 		if key.count_utf8_bytes() > 128 {
-			return Err(Refused("Supply a stable key of 1 to 128 bytes."))
+			return Err(Refused("key_size", "Supply a stable key of 1 to 128 bytes."))
 		}
 		if body.count_utf8_bytes() > 8192 {
-			return Err(Refused("Body must contain 1 to 8192 bytes."))
+			return Err(Refused("body_size", "Body must contain 1 to 8192 bytes."))
 		}
 		fingerprint = Codec.sha256_hex(Json.to_str({ recipient, body, id, lease }).to_utf8())
 		fresh = Token.new!() ? |_| Storage
@@ -96,20 +140,23 @@ Store :: [].{
 			|tx| {
 				conn = SQLite.within(tx)
 				if !Security.can_write!(tx, actor)? {
-					return Err(Refused("Mailbox write access disabled."))
+					return Err(Refused("writes_disabled", "Mailbox write access disabled."))
 				}
 				saved : [Some({ fingerprint : Str, result : Str }), None]
 				saved = SQLite.query("SELECT fingerprint,result FROM receipts WHERE actor=:owner AND op=:op AND key=:key").optional!(conn, { owner, op, key }) ? |_| Storage
-				result = match saved {
-					Some(row) if row.fingerprint == fingerprint => row.result
-					Some(_) => return Err(Refused("Key already used with different input."))
+				(result, replay) = match saved {
+					Some(row) if row.fingerprint == fingerprint => (row.result, True)
+					Some(_) => return Err(Refused("key_conflict", "Key already used with different input."))
 					None => {
 						created = apply!(tx, vault, owner, dest, fresh.to_str(), mutation)?
 						SQLite.query("INSERT INTO receipts(actor,op,key,fingerprint,result) VALUES(:owner,:op,:key,:fingerprint,:result)").execute!(conn, { owner, op, key, fingerprint, result: created }) ? |_| Storage
-						created
+						(created, False)
 					}
 				}
-				JsonValue.parse(result).map_err(|_| Storage)
+				value = JsonValue.parse(result) ? |_| Storage
+				message = (value.get("id") ?? Null).as_str() ? |_| Storage
+				Audit.mutation!(conn, owner, op, message, replay)?
+				Ok(value)
 			},
 		)
 	}
@@ -151,6 +198,18 @@ inbox_sql =
 	\\FROM messages WHERE ${claimable}
 	\\ORDER BY rowid LIMIT :cap
 
+evidence_sql =
+	\\SELECT coalesce((SELECT outcome || coalesce(' · ' || reason,'') FROM relay_events
+	\\  WHERE message_id=:id AND event_type GLOB 'delivery.*' ORDER BY seq DESC LIMIT 1),'No callback evidence') AS delivery,
+	\\ coalesce((SELECT operation || ' · ' || outcome || coalesce(' · ' || reason,'') FROM relay_events
+	\\  WHERE message_id=:id AND event_type GLOB 'permission.*' ORDER BY seq DESC LIMIT 1),'No recorded decision') AS policy
+
+inspect_sql =
+	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,${visible_body},created,
+	\\${effective_state}
+	\\FROM messages m WHERE id=:id AND (sender=:owner OR recipient=:owner)
+	\\AND thread=(SELECT thread FROM relay_threads WHERE trace_id=:trace)
+
 thread_sql =
 	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,${visible_body},created,
 	\\${effective_state}
@@ -164,7 +223,7 @@ apply! = |tx, vault, owner, dest, fresh, mutation| match mutation {
 		acquired : [Some(Str), None]
 		acquired = SQLite.query(claim_sql).optional!(SQLite.within(tx), { owner, id, lease: fresh }) ? |_| Storage
 		match acquired {
-			None => Err(Refused("Message unavailable or already claimed."))
+			None => Err(Refused("unavailable", "Message unavailable or already claimed."))
 			Some(_) => Ok(Json.to_str({ id, lease: fresh }))
 		}
 	}
@@ -193,7 +252,7 @@ complete! = |tx, owner, id, lease| {
 	completed : [Some(Str), None]
 	completed = SQLite.query(complete_sql).optional!(SQLite.within(tx), { owner, id, lease }) ? |_| Storage
 	match completed {
-		None => Err(Refused("Missing, expired or stale claim."))
+		None => Err(Refused("lease", "Missing, expired or stale claim."))
 		Some(thread) => Ok(thread)
 	}
 }
@@ -211,7 +270,7 @@ insert! = |tx, vault, envelope, body| {
 	limited : I64
 	limited = SQLite.query(budget_sql).one!(conn, { thread, sender, root: if (parent.is_empty()) 1.I64 else 0.I64 }) ? |_| Storage
 	if limited != 0 {
-		return Err(Refused("Conversation or sender budget reached. Ask the owner to review."))
+		return Err(Refused("budget", "Conversation or sender budget reached. Ask the owner to review."))
 	}
 	sealed = vault.seal!(envelope, body)?
 	SQLite.query("INSERT INTO messages(id,thread,parent,sender,recipient,body) VALUES(:id,:thread,nullif(:parent,''),:sender,:recipient,:sealed)").execute!(conn, { id, thread, parent, sender, recipient, sealed }) ? |_| Storage

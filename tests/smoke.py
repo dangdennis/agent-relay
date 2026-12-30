@@ -206,6 +206,57 @@ def check_access():
     return cid, creds, dot, duet
 
 
+def check_mailbox_contract(binary):
+    """Freeze the existing MCP contract without requiring a third login."""
+    with running(binary):
+        resource = json.loads(http("/.well-known/oauth-protected-resource/mcp")[0])
+        assert resource["resource"] == base + "/mcp"
+        assert resource["authorization_servers"] == [base]
+        metadata = json.loads(http("/.well-known/oauth-authorization-server")[0])
+        assert metadata["registration_endpoint"] == base + "/oauth/register"
+        assert "S256" in metadata["code_challenge_methods_supported"]
+        assert "none" in metadata["token_endpoint_auth_methods_supported"]
+
+        dot = authorize("dot")[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        fields = {
+            "list_agents": set(),
+            "list_inbox": set(),
+            "get_thread": {"thread"},
+            "send_message": {"recipient", "body", "key"},
+            "claim_message": {"id", "key"},
+            "reply_message": {"id", "lease", "body", "key"},
+            "acknowledge_message": {"id", "lease", "key"},
+        }
+        for token, owner, peer in [(dot, "dot", "duet"), (duet, "duet", "dot")]:
+            assert call(token, "list_agents") == {"self": owner, "peer": peer}
+            tools = {t["name"]: t for t in rpc(token, "tools/list", {})["result"]["tools"]}
+            for name, names in fields.items():
+                schema = tools[name]["inputSchema"]
+                assert set(schema["required"]) == set(schema["properties"]) == names
+                assert schema["additionalProperties"] is False
+                assert tools[name]["annotations"]["readOnlyHint"] == ("key" not in names)
+
+        send = dict(recipient="duet", body="Synthetic summary", key="boundary")
+        for override in (dict(sender="duet"), dict(recipient="third"), dict(body=42),
+                         dict(body=" "), dict(body="x" * 8193), dict(key="x" * 129)):
+            assert call(dot, "send_message", **(send | override)) is None
+        assert call(duet, "list_inbox")["messages"] == []
+        assert call(dot, "send_message", **send)
+        assert call(duet, "list_inbox")["messages"][0]["sender"] == "dot"
+
+        # A redacted envelope lets us test a nonparticipant read on the real
+        # schema, without inventing credentials or bypassing vault encryption.
+        with database() as db:
+            db.execute(
+                "INSERT INTO messages(id,thread,sender,recipient,body,state,processed_at,redacted_at) "
+                "VALUES('private','private','third','duet','','processed',"
+                "unixepoch('now','-31 days'),unixepoch())"
+            )
+        assert call(duet, "get_thread", thread="private")["messages"][0]["id"] == "private"
+        assert call(dot, "get_thread", thread="private") == {"messages": []}
+
+
 def subscribe(duet):
     init = rpc(duet, "initialize", {"protocolVersion": "2025-11-25"})
     assert "events" in init["result"]["capabilities"]
@@ -448,6 +499,8 @@ def check_revocation(cid, creds, sub):
             form=True,
         )[0]
     )
+    http("/mcp", {}, token=creds["access_token"], status=(401,))
+    assert call(renewed["access_token"], "list_agents")["self"] == "dot"
     http("/oauth/revoke", dict(client_id=cid, token=renewed["refresh_token"]), form=True)
     http("/mcp", {}, token=renewed["access_token"], status=(401,))
     assert "Active inbox subscriptions · 0" in console("dot")
@@ -460,6 +513,7 @@ class Receiver(BaseHTTPRequestHandler):
     """Only the test build routes callbacks to this loopback listener."""
 
     pause = None
+    retry_once = False
 
     def wait_if_paused(self, kind):
         pause = self.pause
@@ -500,13 +554,15 @@ class Receiver(BaseHTTPRequestHandler):
         assert set(obj) == {"name", "eventId", "timestamp", "data"}
         assert set(obj["data"]) == {"message_id"}
         assert event == obj["eventId"] == f'evt_{obj["data"]["message_id"]}_{sid}'
+        self.wait_if_paused("delivery")
         if self.path == "/gone":
             assert signed == new
             self.wait_if_paused("gone")
             self.send_response(410)
         else:
             assert self.path == "/test" and signed == f"{new} {old}"
-            self.send_response(204)
+            self.send_response(503 if Receiver.retry_once else 204)
+            Receiver.retry_once = False
         self.end_headers()
 
 
@@ -610,6 +666,10 @@ def check_retention(previous, binary):
         assert "Synthetic request" not in page and "Synthetic answer" not in page
 
         check_live_retention(db, dot, duet, late)
+        assert db.execute(
+            "SELECT count(*) FROM relay_events WHERE event_type='message.redacted' AND message_id=?",
+            (late["id"],),
+        ).fetchone() == (1,)
         if legacy:
             assert db.execute(
                 "SELECT body NOT IN ('','Unknown completion'),processed_at,retention_fallback_at>=unixepoch()-60,redacted_at "
@@ -832,9 +892,245 @@ def wait_for_deferred_job(db):
     assert db.execute("SELECT count(*) FROM delivery_attempts").fetchone() == (0,)
 
 
+def check_dashboard(binary):
+    with running(binary):
+        dot = authorize("dot")[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        msg = call(dot, "send_message", recipient="duet", key="inspect", body="<b>private marker</b>")
+        assert call(duet, "list_inbox")
+        with database() as db:
+            trace = db.execute("SELECT trace_id FROM relay_threads").fetchone()[0]
+        detail = "/manage/message?" + urlencode(dict(id=msg["id"], trace=trace))
+        for path in ("/manage", "/manage/events", detail):
+            http(path, token=dot, status=(303,))
+        before, cookie = http("/manage", cookie=sessions["dot"])
+        assert "Open activity" in before and trace not in before
+        cookie = cookie or sessions["dot"]
+        http("/manage/events", cookie=cookie, status=(403,))
+        http(detail, cookie=cookie, status=(403,))
+        http("/security", dict(action="activity"), form=True, cookie=cookie, status=(403,))
+        _, elevated = http(
+            "/security", dict(action="activity", password=env["DUET_PASSWORD"], _csrf=csrf(before)),
+            form=True, cookie=cookie, status=(303,),
+        )
+        assert elevated
+        http("/manage/events", cookie=cookie, status=(403,))
+        page = http("/manage", cookie=elevated)[0]
+        assert "Message flow" in page and "message.sent" in page and "message.received" in page
+        assert trace in page and "private marker" not in page
+        first = http("/manage/events", cookie=elevated)[0]
+        assert re.fullmatch(r"event: activity\nid: (\d+)\nretry: 5000\ndata: \1\n\n", first)
+        cursor = re.search(r"id: (\d+)", first)[1]
+        headers = {"Last-Event-ID": cursor}
+        unchanged = http("/manage/events", cookie=elevated, headers=headers)[0]
+        assert unchanged == first.replace("event: activity", "event: heartbeat")
+        assert "Trace explorer" in http("/manage?trace=" + trace, cookie=elevated)[0]
+        assert "message.received" not in http("/manage?kind=sent", cookie=elevated)[0]
+        assert "No events match" in http("/manage?q=xxxxnomatch", cookie=elevated)[0]
+        inspect = http(detail, cookie=elevated)[0]
+        assert "&lt;b&gt;private marker&lt;/b&gt;" in inspect
+        assert "send_message · allowed" in inspect and "No callback evidence" in inspect
+        assert call(dot, "claim_message", id=msg["id"], key="blocked-claim") is None
+        blocked = http("/manage?trace=" + trace + "&kind=problems", cookie=elevated)[0]
+        assert "permission.denied" in blocked and "claim_message unavailable" in blocked
+        http(detail + "x", cookie=elevated, status=(404,))
+        changed = http("/manage/events", cookie=elevated, headers=headers)[0]
+        assert changed.startswith("event: activity") and changed != first
+        with database() as db:
+            assert db.execute(
+                "SELECT count(*) FROM relay_events WHERE event_type='message.viewed' AND actor_kind='owner'"
+            ).fetchone() == (1,)
+            db.execute(
+                "UPDATE messages SET state='processed',processed_at=unixepoch('now','-30 days')"
+            )
+        assert "private marker" not in http(detail, cookie=elevated)[0]
+        for _ in range(16):
+            assert call(dot, "list_agents")
+        page = http("/manage", cookie=elevated)[0]
+        older = re.search(r'href="([^"]+)">Older events', page)[1]
+        previous = http(html.unescape(older), cookie=elevated)[0]
+        ids = lambda doc: set(re.findall(r'<details id="([0-9a-f]{32})"', doc))
+        assert len(ids(page)) == 30 and ids(previous) and ids(page).isdisjoint(ids(previous))
+        control("duet", "revoke-all")
+        http("/manage/events", cookie=elevated, status=(303,))
+
+
+def check_traces(fixture):
+    """Cross the HTTP and job boundaries and reconstruct a conversation from metadata alone."""
+    with running(fixture, crash=True):
+        _, creds, dot, duet = check_access()
+        sub, sid = subscribe(duet)
+        send = dict(recipient="duet", key="secret-key-marker", body="secret-body-marker")
+        with database() as db:
+            # The last audit insert follows message, job and receipt. All must roll back.
+            db.execute(
+                "CREATE TRIGGER inject_failure BEFORE INSERT ON relay_events "
+                "WHEN NEW.operation='send_message' AND NEW.event_type='permission.granted' "
+                "BEGIN SELECT RAISE(ABORT,'test failure'); END"
+            )
+        assert call(dot, "send_message", **send) is None
+        with database() as db:
+            for table in ("messages", "receipts", "relay_threads"):
+                assert not db.execute(f"SELECT 1 FROM {table}").fetchall()
+            assert not db.execute("SELECT 1 FROM rook_jobs WHERE stage='notify'").fetchall()
+            assert not db.execute("SELECT 1 FROM relay_events WHERE message_id IS NOT NULL").fetchall()
+            db.execute("DROP TRIGGER inject_failure")
+        with pause_callback("delivery") as started:
+            root = call(dot, "send_message", **send)
+            assert root and started.wait(6)
+            with database() as db:
+                assert db.execute(
+                    "SELECT event_type FROM relay_events WHERE notification_id IS NOT NULL ORDER BY seq"
+                ).fetchall() == [("delivery.queued",), ("delivery.started",)]
+            # A subscription with a slow callback must not hold the writer lock.
+            assert call(dot, "send_message", **send) == root
+        wait_for_attempts(sid, ["204"])
+        with database() as db:
+            trace = db.execute("SELECT trace_id FROM relay_threads").fetchone()[0]
+            assert re.fullmatch("[0-9a-f]{32}", trace)
+            db.execute(
+                "CREATE TRIGGER inject_read_failure BEFORE INSERT ON relay_events "
+                "WHEN NEW.event_type='message.received' BEGIN SELECT RAISE(ABORT,'test failure'); END"
+            )
+        assert call(duet, "list_inbox") is None
+        with database() as db:
+            db.execute("DROP TRIGGER inject_read_failure")
+        assert call(duet, "list_inbox")["messages"][0]["body"] == send["body"]
+        claim = call(duet, "claim_message", id=root["id"], key="take")
+
+    with running(fixture):
+        assert call(duet, "claim_message", id=root["id"], key="take") == claim
+        answer = dict(**claim, key="answer", body="secret-reply-marker")
+        child = call(duet, "reply_message", **answer)
+        assert child and call(duet, "reply_message", **answer) == child
+        lease = call(dot, "claim_message", id=child["id"], key="take")
+        ack = call(dot, "acknowledge_message", **lease, key="stop")
+        assert ack and call(dot, "acknowledge_message", **lease, key="stop") == ack
+        Receiver.retry_once = True
+        transient = call(dot, "send_message", **dict(send, key="retry"))
+        wait_for_attempts(sid, ["204", "503"])
+        with database() as db:
+            db.execute("UPDATE rook_jobs SET available=0 WHERE stage='notify' AND state='pending'")
+        assert call(dot, "send_message", **dict(send, key="retry")) == transient
+        wait_for_attempts(sid, ["204", "503", "204"])
+        with database() as db:
+            attempts = db.execute(
+                "SELECT event_type,notification_id FROM relay_events WHERE message_id=? "
+                "AND notification_id IS NOT NULL ORDER BY seq", (transient["id"],)
+            ).fetchall()
+            assert len({a[1] for a in attempts}) == 1
+            assert [a[0] for a in attempts] == [
+                "delivery.queued", "delivery.started", "delivery.retry_scheduled",
+                "delivery.retried", "delivery.accepted",
+            ]
+        other = call(duet, "send_message", recipient="dot", key="other", body="Separate")
+        assert call(dot, "claim_message", id="secret-id-marker", key="denied") is None
+        with database() as db:
+            assert db.execute(
+                "SELECT trace_id FROM message_context WHERE message_id=?", (other["id"],)
+            ).fetchone()[0] != trace
+            db.row_factory = sqlite3.Row
+            rows = db.execute("SELECT * FROM relay_events ORDER BY seq").fetchall()
+            chain = [r for r in rows if r["trace_id"] == trace]
+            by_id = {r["event_id"]: r for r in chain}
+            assert len(chain) == len(by_id)
+            assert all(r["classification"] == "confidential" for r in chain)
+            kinds = [r["event_type"] for r in chain]
+            assert kinds.count("operation.replayed") == 4
+            assert [k for k in kinds if k.startswith("message.")] == [
+                "message.sent", "message.received", "message.claimed", "message.completed",
+                "message.sent", "message.claimed", "message.completed", "message.acknowledged",
+            ]
+            sent, reply = [r for r in chain if r["event_type"] == "message.sent"]
+            assert sent["actor"] == reply["recipient"] == "dot"
+            assert sent["recipient"] == reply["actor"] == "duet"
+            assert reply["parent_message_id"] == root["id"] == sent["message_id"]
+            assert reply["message_id"] == child["id"]
+            completion = by_id[reply["parent_event_id"]]
+            assert completion["event_type"] == "message.completed"
+            assert by_id[completion["parent_event_id"]]["event_type"] == "message.claimed"
+            delivery = [r for r in chain if r["notification_id"]]
+            assert [r["event_type"] for r in delivery] == [
+                "delivery.queued", "delivery.started", "delivery.accepted",
+            ]
+            assert delivery[2]["parent_event_id"] == delivery[1]["event_id"]
+            assert delivery[2]["reason"] == "204"
+            assert {r["event_type"] for r in rows} >= {
+                "client.registered", "grant-created", "authentication.denied", "agent.authenticated",
+                "permission.granted", "permission.denied", "operation.failed", "subscription.verified",
+            }
+            audit = json.dumps([dict(r) for r in rows])
+            for marker in (send["body"], send["key"], answer["body"], "secret-id-marker",
+                           dot, duet, creds["refresh_token"], claim["lease"], lease["lease"],
+                           sub["delivery"]["secret"], sub["delivery"]["url"]):
+                assert marker not in audit
+
+
+def check_rollback(previous, binary, fallback, work):
+    """Exercise a real older executable only when explicitly provided."""
+    send = dict(recipient="duet", key="upgrade", body="Before migration")
+    with running(previous, crash=True):
+        dot = authorize("dot")[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        root = call(dot, "send_message", **send)
+        with database() as db:
+            version = db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0]
+            if version != 9:
+                return
+            before = db.execute("SELECT * FROM receipts").fetchall()
+            # Save a consistent backup even when WAL frames have not checkpointed.
+            with closing(sqlite3.connect(work / "snapshot.sqlite3")) as copy:
+                db.backup(copy)
+
+    # Fail partway through migration 10. No new tables or history may leak out.
+    with database() as db:
+        db.execute("CREATE TABLE relay_threads(test INTEGER)")
+    expect_start_failure(binary)
+    with database() as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='relay_events'").fetchall()
+        assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (9,)
+        db.execute("DROP TABLE relay_threads")
+    with running(binary), database() as db:
+        assert db.execute("SELECT * FROM receipts").fetchall() == before
+        assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (10,)
+        trace, source = db.execute(
+            "SELECT trace_id,source FROM relay_events WHERE message_id=?", (root["id"],)
+        ).fetchone()
+        assert source == "history"
+        assert call(dot, "send_message", **send) == root
+        claim = call(duet, "claim_message", id=root["id"], key="claim")
+        reply = call(duet, "reply_message", **claim, body="After migration", key="reply")
+    expect_start_failure(previous)
+    with running(fallback), database() as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT trace_id FROM relay_threads").fetchall() == [(trace,)]
+        assert call(dot, "list_inbox")["messages"][0]["id"] == reply["id"]
+        assert call(dot, "send_message", **send) == root
+        claim = call(dot, "claim_message", id=reply["id"], key="fallback")
+    with running(binary), database() as db:
+        assert call(dot, "acknowledge_message", **claim, key="after")["processed"]
+        assert db.execute(
+            "SELECT DISTINCT trace_id FROM relay_events WHERE message_id IS NOT NULL"
+        ).fetchall() == [(trace,)]
+        assert db.execute("SELECT count(*) FROM relay_events WHERE event_type='message.sent'").fetchone() == (2,)
+    # A pre-upgrade snapshot is the only safe way back to v9. Keep both files.
+    with running(previous, RELAY_DB=str(work / "snapshot.sqlite3")):
+        assert call(dot, "send_message", **send) == root
+        assert call(duet, "list_inbox")["messages"][0]["body"] == send["body"]
+
+
 def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
     previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
+    env["RELAY_DB"] = str(fixture.parent / "dashboard.sqlite3")
+    check_dashboard(binary)
+    env["RELAY_DB"] = str(fixture.parent / "traces.sqlite3")
+    check_traces(fixture)
+    if previous != binary:
+        env["RELAY_DB"] = str(fixture.parent / "rollback.sqlite3")
+        check_rollback(previous, binary, os.environ.get("RELAY_FALLBACK_BIN", binary), fixture.parent)
+    env["RELAY_DB"] = str(fixture.parent / "contract.sqlite3")
+    check_mailbox_contract(binary)
     env["RELAY_DB"] = str(fixture.parent / "encryption.sqlite3")
     check_encryption(previous, binary)
     env["RELAY_DB"] = str(fixture.parent / "retention.sqlite3")
@@ -871,7 +1167,8 @@ def run(fixture):
         check_disconnect_and_logout(duet)
         check_revocation(cid, creds, sub)
     print(
-        "PASS owner controls, encryption, retention, OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
+        "PASS tracing, dashboard, SSE, owner controls, encryption, retention, OAuth, scopes, "
+        "signed events, retry, rotation, restart, replay, leases, replies, review, budgets and revocation"
     )
 
 

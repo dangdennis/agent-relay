@@ -63,6 +63,9 @@ Python runs only in tests. The smoke suite first checks the production binary re
 | [Views.roc](../Views.roc) | Page layout, login, OAuth consent, mailbox status and CSS |
 | [Mailbox.roc](../Mailbox.roc) | MCP discovery, scope filtering, required arguments and conversion to typed mutations |
 | [Store.roc](../Store.roc) | Participant reads, leases, atomic writes, budgets, replay receipts and body retention |
+| [Journal.roc](../Journal.roc) | Immutable migration 10, historical metadata and state triggers |
+| [Audit.roc](../Audit.roc) | Bounded event fields, disclosure and replay checks |
+| [Activity.roc](../Activity.roc) and [Dashboard.roc](../Dashboard.roc) | Owner queries, SSE cursors and escaped activity pages |
 | [Events.roc](../Events.roc) | Subscription verification, expiry, enqueue, callback results and retry policy |
 
 ## Webhook registration
@@ -76,7 +79,7 @@ The final write checks the grant and the original token or encrypted destination
 1. The owner grants a client `mail:read` and `mail:write`. The OAuth connection selects the mailbox. `list_agents` returns its identity and permitted peer.
 2. `send_message` takes `recipient`, `body` and a stable `key`. A single immediate transaction writes the message, notification jobs and replay receipt. The runner wakes after commit.
 3. The receiver calls `list_inbox` after an event or on a schedule. `claim_message` takes `id` and `key` and returns a ten-minute lease. A fresh claim needs a new key. After five expired claims the item moves to review.
-4. `reply_message` takes `id`, `lease`, `body` and `key`. The reply and completion commit together. For a terminal message, use `acknowledge_message` with the same fields except `body`. It sends no event.
+4. `reply_message` takes `id`, `lease`, `body` and `key`. The reply and completion commit together. For a terminal message, use `acknowledge_message` with the same fields except `body`. It sends no notification and records a local audit event.
 5. `get_thread` takes `thread` and returns up to 50 messages. An empty `body` marks expired text. The console shows the latest 50 across threads. The inbox returns up to ten available items.
 
 Completion sets `processed_at` in the reply or acknowledgement transaction. Legacy rows with no reliable completion record use `retention_fallback_at` for the upgrade time and leave `processed_at` null. Reads and cleanup share a 30-day cutoff measured in UTC. Cleanup sets `body` to an empty string and stamps `redacted_at` once. All timestamps are Unix seconds. Keep the message row, receipt fingerprints and results intact. The [upgrade test](#edit-and-verify) exercises startup cleanup and wakes the recurring job on disposable data.
@@ -97,3 +100,18 @@ gh api "repos/{owner}/{repo}/rules/branches/main" --jq '.[].type'
 ```
 
 Check existing rules first to avoid duplicates. The policy requires an up-to-date pull request, resolved review threads and the GitHub Actions check. It blocks deletion and force pushes. The approval count is zero to support a single maintainer. Teams can require independent approval. Enable secret scanning and push protection under the repository's code security settings.
+
+## Rehearse migration 10
+
+From a checkout containing these revisions, use disposable paths for the v9 and schema-only executables. Both use the same toolchain as the release. Run inside the repository after setup.
+
+```sh
+mkdir -p build/v9-src build/fallback-src
+git archive 4c6e0b8 -- '*.roc' | tar -x -C build/v9-src
+git archive c79d659 -- '*.roc' | tar -x -C build/fallback-src
+mise exec -- roc build --opt=dev --output=build/v9 build/v9-src/main.roc
+mise exec -- roc build --opt=dev --output=build/fallback build/fallback-src/main.roc
+RELAY_PREVIOUS_BIN=build/v9 RELAY_FALLBACK_BIN=build/fallback mise run check
+```
+
+The test injects a migration conflict and verifies atomic rollback. It checks a real upgrade, old-binary refusal, continued writes through the compatible fallback, re-upgrade, and recovery from an isolated pre-upgrade SQLite backup. The default smoke test uses the current binary across restarts and does not prove the older executable path.

@@ -31,7 +31,11 @@ import Mailbox
 import Store
 import Vault
 import Views
+import Activity
+import Dashboard
 import Security
+import Journal
+import Audit
 import Events
 import jobs.Runner
 import jobs.Jobs
@@ -68,6 +72,7 @@ Web :: [].{
 				{ version: 7, statements: Store.retention_schema },
 				{ version: 8, statements: Vault.schema },
 				{ version: 9, statements: Security.schema },
+				{ version: 10, statements: Journal.schema },
 			],
 		) ? |_| Fail("cannot migrate ${file}")
 		SQLite.query(Store.redact_sql).execute!(SQLite.pool(db), {}) ? |_| Fail("cannot apply message retention")
@@ -106,12 +111,23 @@ Web :: [].{
 		Layer.public(pages)
 			.concat(Layer.public(OAuth.routes(|ctx| ctx.agents)))
 
-			.concat(OAuth.require(|ctx| ctx.agents, |ctx, access| Ok({ scopes: access.scopes(), callback: ctx.callback, db: ctx.db, vault: ctx.vault, owner: access.owner(), grant: access.id() })).routes([agent_endpoint])),
+			.concat(audit_auth.then(OAuth.require(|ctx| ctx.agents, |ctx, access| Ok({ scopes: access.scopes(), callback: ctx.callback, db: ctx.db, vault: ctx.vault, owner: access.owner(), grant: access.id() }))).routes([agent_endpoint])),
 	)
 
 	web = App.bind(routes)
 		|> App.with_layer(Layer.when(Deployment.layer(|ctx| ctx.site, On("/health")).then(Csrf.middleware(|ctx| ctx.csrf)), |req| req.path() != Runner.path))
 }
+
+audit_auth : Layer(Web.Context, Web.Context)
+audit_auth = Layer.new(
+	|next!| |req, ctx| {
+		res = next!(req, ctx)
+		if res.status() == 401 {
+			_ = Audit.unauthorized!(ctx.db)
+		}
+		res
+	},
+)
 
 agent_endpoint : Route.Action(Mailbox.Access, Res, Route.Errors([]))
 agent_endpoint = Route.post("/mcp").handle(|i| Ok(Mailbox.serve!(i.context, i.request)))
@@ -130,6 +146,11 @@ login! = |ctx, req| {
 
 pages : List(Route.Action(Web.Context, Res, Route.Errors([])))
 pages = [
+	Route.get("/activity.css").handle(|_| Ok(Res.text(Dashboard.styles).with_content_type("text/css; charset=utf-8"))),
+	Route.get("/activity.js").handle(|_| Ok(Res.text(Dashboard.script).with_content_type("text/javascript; charset=utf-8"))),
+	Route.get("/manage").handle(signed_in(manage!)),
+	Route.get("/manage/events").handle(signed_in(manage!)),
+	Route.get("/manage/message").handle(signed_in(manage!)),
 	Route.get("/relay.css").handle(|_| Ok(Res.text(Views.styles).with_content_type("text/css; charset=utf-8"))),
 	Route.post("/logout").handle(
 		|i| {
@@ -286,10 +307,52 @@ control! = |req, ctx, login| {
 		}
 		Blocked(wait) => return Ok(Res.too_many_requests(wait))
 	}
-	match Security.change!(ctx.db, actor, form.get("action") ?? "") {
+	action = form.get("action") ?? ""
+	if action == "activity" {
+		config = ctx.site.session()
+		now = req.time() ? |_| Unavailable
+		session = Session.load(req, config).insert("activity_until", (now.to_unix_seconds() + 600).to_str())
+		SQLite.query("INSERT INTO relay_events(actor_kind,actor,event_type,outcome) VALUES('owner',:actor,'activity.opened','allowed')").execute!(
+			SQLite.pool(ctx.db),
+			{ actor: actor },
+		) ? |_| Unavailable
+		return Session.save(Res.redirect("/manage").no_store(), session, config).map_err(|_| Unavailable)
+	}
+	match Security.change!(ctx.db, actor, action) {
 		Ok(SessionsRevoked) => Ok(Res.redirect("/login").no_store())
 		Ok(PolicyChanged) => Ok(Res.redirect("/security").no_store())
 		Err(Invalid) => Ok(Res.bad_request("Choose a security action."))
 		Err(Storage) => Err(Unavailable)
+	}
+}
+
+# The signed elevation rides the verified Rook session. Sign-in creates a
+# fresh session, logout revokes it, and the deadline never slides on refresh.
+manage! : Req, Web.Context, Logins.Login => Answer
+manage! = |req, ctx, login| {
+	now = req.time() ? |_| Unavailable
+	session = Session.load(req, ctx.site.session())
+	until = I64.from_str(session.get("activity_until") ?? "") ?? 0
+	peer = Security.peer(login.owner()) ? |_| Unavailable
+	if until <= now.to_unix_seconds() {
+		if req.path() != "/manage" {
+			return Ok(Res.forbidden().no_store())
+		}
+		return page(req, ctx, { title: "Relay activity", status: 200 }, |csrf| Dashboard.unlock(csrf, peer))
+	}
+	match req.path() {
+		"/manage/events" => Activity.updates!(ctx.db, req).map_err(|_| Unavailable)
+		"/manage/message" => {
+			trace = req.query("trace") ?? ""
+			found = Store.inspect!(ctx.db, ctx.vault, login.owner(), req.query("id") ?? "", trace) ? |_| Unavailable
+			match found {
+				None => Ok(Res.not_found().no_store())
+				Some(msg) => page(req, ctx, { title: "Message inspector", status: 200 }, |_| Dashboard.inspect(msg, trace))
+			}
+		}
+		_ => {
+			data = Activity.load!(ctx.db, Activity.filters(req)) ? |_| Unavailable
+			Ok(Html.document_response(Dashboard.page(data)).no_store())
+		}
 	}
 }

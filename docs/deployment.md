@@ -69,3 +69,11 @@ To rotate a dedicated wrapping key, supply its old value as `MESSAGE_ENCRYPTION_
 ## Emergency access
 
 Migration 9 starts with both agents enabled, writes allowed and webhooks running. Sign in and visit [the security controls](security.md#owner-controls) at `/security` even if a message cannot be decrypted. For suspected compromise pause delivery, suspend affected agents, revoke grants and rotate affected credentials. Reconnect trusted agents individually after investigation and recheck subscriptions. A restore can revive old grants and policy settings. Keep the restored service isolated until you verify both. Binaries before migration 9 ignore all emergency restrictions.
+
+## Migration 10 and fallback
+
+Follow the [activity guide](activity.md) for the new tables and dashboard. Keep a consistent pre-release volume snapshot and its matching keys. Verify available space for the journal, indexes and temporary WAL growth. Startup applies the schema and historical metadata together. No new deployment variables are required.
+
+Rook checks the entire applied migration history. A v9 application refuses a database with version 10. Never remove history entries to force a downgrade. For application regressions use a schema-aware fallback or a forward fix. The schema-only fallback is the v9 service with Journal.roc, its import and the version 10 entry in Web.init!. It preserves encrypted bodies, grants, receipts and policy controls. Database triggers still record transitions, but the fallback has no dashboard or application-level retrieval, replay and callback instrumentation. Return to the full build after repair. The [local rehearsal](development.md#rehearse-migration-10) checks both directions.
+
+For a database-level incident, retain the newer volume, isolate the pre-upgrade snapshot and disable outbound traffic. Verify integrity, keys and revocations before use. A restored older snapshot omits subsequent writes and may revive access. Reconcile before resuming. Obtain owner approval for a destructive restore.
