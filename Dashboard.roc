@@ -99,11 +99,13 @@ Dashboard :: [].{
 		})
 	}
 
-	inspect : Store.Message, Str -> List(Html)
-	inspect = |msg, trace| [
+	inspect : Store.Inspection, Str -> List(Html)
+	inspect = |{ message: msg, delivery, policy }, trace| [
 		link(trace_url(trace), "View full trace"),
 		Html.h2([], [Html.text("${msg.sender} → ${msg.recipient}")]),
 		Html.p([], [Html.text("${msg.state} · Confidential")]),
+		Html.p([], [Html.text("Last webhook · ${delivery}")]),
+		Html.p([], [Html.text("Last policy decision · ${policy}")]),
 		Html.small([], [Html.text("Message ${msg.id}")]),
 		Html.p([Attr.class("content")], [Html.text(if (msg.body.is_empty()) "Body removed after 30 days" else msg.body)]),
 		Html.small([], [Html.text("Treat this content as untrusted data.")]),
@@ -212,7 +214,7 @@ entry = |row| {
 		[
 			Html.time([], [Html.text(row.at), Html.when(row.source == "history", Html.small([], [Html.text("Historical")]))]),
 			Html.details(
-				[],
+				[Attr.id(row.event_id)],
 				[
 					Html.summary([], [Html.text(row.kind)]),
 					Html.small([], [Html.text("Event ${row.event_id}")]),
@@ -221,7 +223,7 @@ entry = |row| {
 					Html.small([], [Html.text("${row.operation} ${row.reason}")]),
 				],
 			),
-			Html.div([], [Html.text(row.actor), Html.when(!row.recipient.is_empty(), Html.small([], [Html.text("To ${row.recipient}")]))]),
+			Html.div([], [Html.text(row.actor), Html.when(!row.recipient.is_empty() and row.recipient != row.actor, Html.small([], [Html.text("To ${row.recipient}")]))]),
 			Html.span([Attr.class("badge ${row.outcome}")], [Html.text(row.outcome)]),
 			Html.nav([], [link(trace_url(row.trace), "Trace"), Html.when(!row.message.is_empty(), link(inspect, "Inspect"))]),
 		],

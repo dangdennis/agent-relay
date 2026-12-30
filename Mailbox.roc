@@ -51,8 +51,12 @@ Mailbox :: [].{
 			Call(call) => {
 				outcome = match perform!(access, call, allowed) {
 					Ok(value) => Done(value)
-					Err(Refused(reason)) => {
-						_ = Audit.decision!(conn, owner, call.tool(), Denied)
+					Err(Refused(code, reason)) => {
+						hint = match call.tool() {
+							"claim_message" | "reply_message" | "acknowledge_message" => Mcp.text_argument(call, "id") ?? ""
+							_ => ""
+						}
+						_ = Audit.refused!(conn, owner, call.tool(), code, hint)
 						Failed(reason)
 					}
 					Err(Storage) => {
@@ -95,13 +99,13 @@ perform! : Mailbox.Access, Mcp.Call, List(Spec) => Try(JsonValue, Store.Error)
 perform! = |access, call, allowed| {
 	owner = access.owner
 	op = call.tool()
-	spec = allowed.find_first(|t| t.name == op) ? |_| Refused("Unknown operation.")
+	spec = allowed.find_first(|t| t.name == op) ? |_| Refused("unknown_operation", "Unknown operation.")
 	field = |name| Mcp.text_argument(call, name) ?? ""
 	match call.arguments() {
 		Object(args) if args.len() == spec.fields.len() and spec.fields.all(|name| !field(name).trim().is_empty()) => {}
-		_ => return Err(Refused("Use exactly the required fields, with nonempty string values."))
+		_ => return Err(Refused("invalid_fields", "Use exactly the required fields, with nonempty string values."))
 	}
-	dest = Security.peer(owner) ? |_| Refused("Unknown mailbox.")
+	dest = Security.peer(owner) ? |_| Refused("unknown_mailbox", "Unknown mailbox.")
 	actor = { owner, grant: access.grant }
 	mutation = match op {
 		"list_agents" => {
@@ -111,11 +115,11 @@ perform! = |access, call, allowed| {
 		"list_inbox" => return messages(Store.read!(access.db, access.vault, actor, Inbox)?)
 		"get_thread" => return messages(Store.read!(access.db, access.vault, actor, Thread(field("thread")))?)
 		"send_message" if field("recipient") == dest => Send(field("body"))
-		"send_message" => return Err(Refused("Recipient is not permitted."))
+		"send_message" => return Err(Refused("recipient", "Recipient is not permitted."))
 		"claim_message" => Claim(field("id"))
 		"reply_message" => Reply(field("id"), field("lease"), field("body"))
 		"acknowledge_message" => Acknowledge(field("id"), field("lease"))
-		_ => return Err(Refused("Unknown operation."))
+		_ => return Err(Refused("unknown_operation", "Unknown operation."))
 	}
 	result = Store.write!(access.db, access.vault, actor, dest, field("key"), mutation)?
 	match mutation {

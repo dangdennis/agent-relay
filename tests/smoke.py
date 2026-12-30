@@ -666,6 +666,10 @@ def check_retention(previous, binary):
         assert "Synthetic request" not in page and "Synthetic answer" not in page
 
         check_live_retention(db, dot, duet, late)
+        assert db.execute(
+            "SELECT count(*) FROM relay_events WHERE event_type='message.redacted' AND message_id=?",
+            (late["id"],),
+        ).fetchone() == (1,)
         if legacy:
             assert db.execute(
                 "SELECT body NOT IN ('','Unknown completion'),processed_at,retention_fallback_at>=unixepoch()-60,redacted_at "
@@ -923,7 +927,12 @@ def check_dashboard(binary):
         assert "Trace explorer" in http("/manage?trace=" + trace, cookie=elevated)[0]
         assert "message.received" not in http("/manage?kind=sent", cookie=elevated)[0]
         assert "No events match" in http("/manage?q=xxxxnomatch", cookie=elevated)[0]
-        assert "&lt;b&gt;private marker&lt;/b&gt;" in http(detail, cookie=elevated)[0]
+        inspect = http(detail, cookie=elevated)[0]
+        assert "&lt;b&gt;private marker&lt;/b&gt;" in inspect
+        assert "send_message · allowed" in inspect and "No callback evidence" in inspect
+        assert call(dot, "claim_message", id=msg["id"], key="blocked-claim") is None
+        blocked = http("/manage?trace=" + trace + "&kind=problems", cookie=elevated)[0]
+        assert "permission.denied" in blocked and "claim_message unavailable" in blocked
         http(detail + "x", cookie=elevated, status=(404,))
         changed = http("/manage/events", cookie=elevated, headers=headers)[0]
         assert changed.startswith("event: activity") and changed != first
@@ -935,6 +944,13 @@ def check_dashboard(binary):
                 "UPDATE messages SET state='processed',processed_at=unixepoch('now','-30 days')"
             )
         assert "private marker" not in http(detail, cookie=elevated)[0]
+        for _ in range(16):
+            assert call(dot, "list_agents")
+        page = http("/manage", cookie=elevated)[0]
+        older = re.search(r'href="([^"]+)">Older events', page)[1]
+        previous = http(html.unescape(older), cookie=elevated)[0]
+        ids = lambda doc: set(re.findall(r'<details id="([0-9a-f]{32})"', doc))
+        assert len(ids(page)) == 30 and ids(previous) and ids(page).isdisjoint(ids(previous))
         control("duet", "revoke-all")
         http("/manage/events", cookie=elevated, status=(303,))
 
@@ -1110,8 +1126,9 @@ def run(fixture):
     check_dashboard(binary)
     env["RELAY_DB"] = str(fixture.parent / "traces.sqlite3")
     check_traces(fixture)
-    env["RELAY_DB"] = str(fixture.parent / "rollback.sqlite3")
-    check_rollback(previous, binary, os.environ.get("RELAY_FALLBACK_BIN", binary), fixture.parent)
+    if previous != binary:
+        env["RELAY_DB"] = str(fixture.parent / "rollback.sqlite3")
+        check_rollback(previous, binary, os.environ.get("RELAY_FALLBACK_BIN", binary), fixture.parent)
     env["RELAY_DB"] = str(fixture.parent / "contract.sqlite3")
     check_mailbox_contract(binary)
     env["RELAY_DB"] = str(fixture.parent / "encryption.sqlite3")
@@ -1150,7 +1167,8 @@ def run(fixture):
         check_disconnect_and_logout(duet)
         check_revocation(cid, creds, sub)
     print(
-        "PASS owner controls, encryption, retention, OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
+        "PASS tracing, dashboard, SSE, owner controls, encryption, retention, OAuth, scopes, "
+        "signed events, retry, rotation, restart, replay, leases, replies, review, budgets and revocation"
     )
 
 

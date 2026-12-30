@@ -2,7 +2,7 @@ import pf.Sqlite
 import sql.SQLite
 
 # Receipts, credentials, callback configuration and untrusted tool input must
-# never reach this module. Operation names come from the server's tool list.
+# never reach the event table. Operation names come from the server's tool list.
 Audit :: [].{
 	Decision : [Authenticated, Granted, Denied, Failed, Suspended]
 
@@ -16,6 +16,14 @@ Audit :: [].{
 			Failed => ("operation.failed", "failed", "storage")
 		}
 		SQLite.query("INSERT INTO relay_events(actor_kind,actor,event_type,operation,outcome,reason) VALUES('agent',:owner,:kind,:operation,:outcome,nullif(:reason,''))").execute!(conn, { owner, operation, kind, outcome, reason }) ? |_| Storage
+		Ok({})
+	}
+
+	# Resolve a refused operation's hint only against a participant envelope.
+	# A nonexistent or unrelated ID is never persisted, even as a trace ID.
+	refused! : SQLite.Connection, Str, Str, Str, Str => Try({}, [Storage])
+	refused! = |conn, owner, operation, reason, hint| {
+		SQLite.query(refusal_sql).execute!(conn, { owner, operation, reason, hint }) ? |_| Storage
 		Ok({})
 	}
 
@@ -34,7 +42,11 @@ Audit :: [].{
 		if ids.is_empty() {
 			return Ok({})
 		}
-		SQLite.query(disclosure_sql).execute!(conn, { owner, operation, ids: Json.to_str(ids) }) ? |_| Storage
+		written : List(I64)
+		written = SQLite.query(disclosure_sql).all!(conn, { owner, operation, ids: Json.to_str(ids) }) ? |_| Storage
+		if written.len() != ids.len() {
+			return Err(Storage)
+		}
 		Ok({})
 	}
 
@@ -65,9 +77,15 @@ disclosure_sql =
 	\\  :owner,c.recipient,CASE WHEN c.recipient=:owner AND :operation<>'console'
 	\\    THEN 'message.received' ELSE 'message.viewed' END,:operation,'served'
 	\\FROM json_each(:ids) j JOIN message_context c ON c.message_id=j.value
-	\\WHERE c.sender=:owner OR c.recipient=:owner ORDER BY j.key
+	\\WHERE c.sender=:owner OR c.recipient=:owner ORDER BY j.key RETURNING seq
 
 mutation_sql =
 	\\INSERT INTO relay_events(trace_id,message_id,actor_kind,actor,recipient,event_type,operation,outcome)
 	\\SELECT trace_id,message_id,'agent',:owner,recipient,:kind,:operation,:outcome FROM message_context
 	\\WHERE message_id=:message AND (sender=:owner OR recipient=:owner) RETURNING seq
+
+refusal_sql =
+	\\INSERT INTO relay_events(trace_id,message_id,actor_kind,actor,recipient,event_type,operation,outcome,reason)
+	\\SELECT coalesce(c.trace_id,lower(hex(randomblob(16)))),c.message_id,'agent',:owner,c.recipient,
+	\\ 'permission.denied',:operation,'denied',:reason
+	\\FROM (SELECT 1) LEFT JOIN message_context c ON c.message_id=:hint AND (c.sender=:owner OR c.recipient=:owner)
