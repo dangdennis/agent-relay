@@ -1,6 +1,6 @@
 # Target architecture
 
-For the implemented subset see the [developer guide](development.md). Tasks, automatic archival, general registration and an audit stream remain planned.
+For the implemented subset see the [developer guide](development.md). Tasks, automatic archival, general registration and external telemetry export remain planned.
 
 One Roc process serves HTTPS via Railway's TLS edge. It owns a file-backed SQLite database and a Rook Jobs runner at concurrency one. Tool handlers and later A2A adapters call the same authorization and state transitions. No model, broker or calendar proxy.
 
