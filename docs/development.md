@@ -85,3 +85,14 @@ After an ambiguous timeout, retry with identical inputs and the original key. Ke
 ## Continuous integration
 
 The `Relay checks` GitHub Actions job runs mise setup and checks on pull requests and pushes to main. It uses a read-only token, pinned actions and cached tool and package downloads. Keep the job name stable for the required branch check. Update the mise version and checksum in the workflow and Dockerfile together.
+
+## Protect main
+
+The workflow runs independently of branch protection. A repository admin can import [the ruleset](../.github/main.ruleset.json) in Settings → Rules → Rulesets → New ruleset → Import, or run this once from the checkout with an authenticated GitHub CLI.
+
+```sh
+gh api --method POST "repos/{owner}/{repo}/rulesets" --input .github/main.ruleset.json
+gh api "repos/{owner}/{repo}/rules/branches/main" --jq '.[].type'
+```
+
+Check existing rules first to avoid duplicates. The policy requires an up-to-date pull request, resolved review threads and the GitHub Actions check. It blocks deletion and force pushes. The approval count is zero to support a single maintainer. Teams can require independent approval. Enable secret scanning and push protection under the repository's code security settings.
