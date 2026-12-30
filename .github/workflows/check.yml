@@ -29,3 +29,5 @@ jobs:
           key: roc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'main.roc') }}
       - run: mise run setup
       - run: mise run check
+      - run: docker build -t agent-relay:test .
+      - run: sh tests/container.sh

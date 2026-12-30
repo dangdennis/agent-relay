@@ -22,4 +22,4 @@ if [ "$(id -u)" = 0 ]; then
     chmod 700 /data
     exec setpriv --reuid=relay --regid=relay --clear-groups --no-new-privs -- ./relay
 fi
-exec ./relay
+exec setpriv --no-new-privs -- ./relay
