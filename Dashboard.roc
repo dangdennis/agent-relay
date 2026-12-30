@@ -7,7 +7,7 @@ import rook.Uri
 Dashboard :: [].{
 	unlock : Html, Str -> List(Html)
 	unlock = |csrf, peer| [
-		Html.p([], [Html.text("Confirm the other mailbox password to view relay activity for 10 minutes.")]),
+		Html.p([], [Html.text("Confirm the other mailbox password to inspect relay traffic and manage agents for 10 minutes.")]),
 		Html.form(
 			[Attr.method("post"), Attr.action("/security")],
 			[
@@ -33,7 +33,7 @@ Dashboard :: [].{
 					[],
 					[
 						Html.a([Attr.href("/manage")], [Html.strong([], [Html.text("⇄  Agent Relay")])]),
-						Html.nav([], [link("/", "Mailbox"), link("/security", "Security"), link("/manage?kind=problems", "Failures")]),
+						Html.nav([], [link("/manage/agents", "Agents"), link("/", "Mailbox"), link("/security", "Security"), link("/manage?kind=problems", "Failures")]),
 					],
 				),
 				Html.main(
@@ -126,7 +126,7 @@ Dashboard :: [].{
 		\\.stats div,.flow,.history{border:1px solid var(--edge);border-radius:.9rem;padding:1.2rem;background:white}
 		\\.stats strong{display:block;font-size:2rem;font-weight:600;letter-spacing:-.04em}.stats div:first-child{background:#103e36;color:white}.stats div:first-child small{color:#a9e9d3}
 		\\.edges{grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr))}.edge{margin-top:.85rem;background:#f4f8f7;padding:.85rem 1.1rem;border-radius:.65rem;gap:.65rem}
-		\\.arrow{flex:1;text-align:center;color:var(--green);border-bottom:2px solid #78b7a6;line-height:1.8}.arrow:after{content:'→';float:right}
+		\\.edge strong{overflow-wrap:anywhere;min-width:0}.arrow{flex:1;text-align:center;color:var(--green);border-bottom:2px solid #78b7a6;line-height:1.8}.arrow:after{content:'→';float:right}
 		\\ul{list-style:none;padding:0;margin:1rem 0}li{display:grid;grid-template-columns:10.5rem 1.4fr 1fr 1fr auto;align-items:center;gap:.75rem;border-top:1px solid var(--edge);padding:.9rem 0}
 		\\li>*{min-width:0;overflow-wrap:anywhere}li small{display:block}time,code{font: .8rem/1.6 ui-monospace,monospace;color:var(--muted)}code{margin-right:1rem}
 		\\summary{cursor:pointer;font-weight:600}details small{margin-top:.4rem}.badge{justify-self:start;font-size:.8rem;font-weight:650;padding:.23rem .6rem;border-radius:.45rem;background:#e0f4eb;color:#096046}

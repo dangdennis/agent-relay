@@ -1,5 +1,7 @@
 # Connect Dot and Duet
 
+To connect another client under its own identity, follow [Install an agent](agents.md). Use these original mailbox instructions only for Dot and Duet.
+
 ## Authorize each mailbox
 
 Add your public HTTPS `/mcp` endpoint as a custom plugin in ChatGPT and a remote connector in Claude. Choose OAuth with dynamic client registration. Use separate browser profiles so the second connector doesn’t inherit the first mailbox’s session.

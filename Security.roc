@@ -1,3 +1,4 @@
+import Audit
 import pf.Sqlite
 import sql.SQLite
 
@@ -41,12 +42,39 @@ Security :: [].{
 		_ => Err(UnknownMailbox)
 	}
 
+	live = "id=:grant AND owner=:owner AND min(expires,access_expires)>unixepoch() AND suspended=0"
+
+	Access : { status : Str, suspended : I64, read_only : I64, transport : Str, directory : I64 }
+
+	access! : Sqlite.Db, Grant => Try([Some(Access), None], [Storage])
+	access! = |db, actor| SQLite.transaction_with!(
+		db,
+		|_| Storage,
+		|tx| {
+			conn = SQLite.within(tx)
+			current : [Some(Access), None]
+			current = SQLite.query(access_sql).optional!(conn, actor) ? |_| Storage
+			Audit.decision!(conn, actor.owner, "mcp", Authenticated)?
+			if current != None {
+				SQLite.query("UPDATE agents SET authenticated=coalesce(authenticated,unixepoch()),last_seen=unixepoch() WHERE id=:owner").execute!(conn, { owner: actor.owner }) ? |_| Storage
+			}
+			Ok(current)
+		},
+	)
+
+	permitted! : SQLite.Connection, Str, Str => Try(Bool, [Storage])
+	permitted! = |conn, sender, recipient| {
+		count : I64
+		count = SQLite.query("SELECT count(*) FROM active_routes WHERE sender=:sender AND recipient=:recipient").one!(conn, { sender, recipient }) ? |_| Storage
+		Ok(count == 1)
+	}
+
 	# Recheck after taking the write lock. A policy change or revocation
 	# can commit between OAuth authentication and the mailbox transaction.
 	can_write! : Sqlite.Transaction, Grant => Try(Bool, [Storage])
 	can_write! = |tx, actor| {
 		active : I64
-		active = SQLite.query("SELECT count(*) FROM relay_grants WHERE id=:grant AND owner=:owner AND expires>unixepoch() AND read_only=0 AND suspended=0").one!(SQLite.within(tx), actor) ? |_| Storage
+		active = SQLite.query("SELECT count(*) FROM agent_grants WHERE ${live} AND status='active' AND read_only=0 AND instr(' '||scope||' ',' mail:write ')>0").one!(SQLite.within(tx), actor) ? |_| Storage
 		Ok(active == 1)
 	}
 
@@ -102,3 +130,8 @@ record! = |conn, actor, action| {
 	SQLite.query("INSERT INTO security_events(actor,action) VALUES(:actor,:action)").execute!(conn, { actor, action }) ? |_| Storage
 	Ok({})
 }
+
+access_sql =
+	\\SELECT status,suspended,read_only,transport,
+	\\ owner NOT IN ('dot','duet') OR EXISTS(SELECT 1 FROM active_routes WHERE sender=:owner AND recipient NOT IN ('dot','duet')) AS directory
+	\\FROM agent_grants WHERE id=:grant AND owner=:owner AND min(expires,access_expires)>unixepoch()

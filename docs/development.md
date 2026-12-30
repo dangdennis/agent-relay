@@ -59,6 +59,8 @@ Python runs only in tests. The smoke suite first checks the production binary re
 | --- | --- |
 | [main.roc](../main.roc) | Environment, origins, startup credentials and port |
 | [Web.roc](../Web.roc) | App assembly, migrations, OAuth, sessions, CSRF, HTTP routes and job runner |
+| [RegistrySchema.roc](../RegistrySchema.roc) and [Registry.roc](../Registry.roc) | Migration 11, lifecycle, permissions and the owner directory |
+| [Enrollment.roc](../Enrollment.roc), [Probe.roc](../Probe.roc) and [AgentsPage.roc](../AgentsPage.roc) | Delegated OAuth consent, synthetic inbox and installation wizard |
 | [Security.roc](../Security.roc) | Mailbox pairing, write authorization, owner controls, revocation and security events |
 | [Views.roc](../Views.roc) | Page layout, login, OAuth consent, mailbox status and CSS |
 | [Mailbox.roc](../Mailbox.roc) | MCP discovery, scope filtering, required arguments and conversion to typed mutations |
@@ -101,7 +103,9 @@ gh api "repos/{owner}/{repo}/rules/branches/main" --jq '.[].type'
 
 Check existing rules first to avoid duplicates. The policy requires an up-to-date pull request, resolved review threads and the GitHub Actions check. It blocks deletion and force pushes. The approval count is zero to support a single maintainer. Teams can require independent approval. Enable secret scanning and push protection under the repository's code security settings.
 
-## Rehearse migration 10
+## Rehearse migration 10 on the migration 10 release
+
+These historical instructions apply at revision `6853659`. Use the next section for the current release.
 
 From a checkout containing these revisions, use disposable paths for the v9 and schema-only executables. Both use the same toolchain as the release. Run inside the repository after setup.
 
@@ -115,3 +119,18 @@ RELAY_PREVIOUS_BIN=build/v9 RELAY_FALLBACK_BIN=build/fallback mise run check
 ```
 
 The test injects a migration conflict and verifies atomic rollback. It checks a real upgrade, old-binary refusal, continued writes through the compatible fallback, re-upgrade, and recovery from an isolated pre-upgrade SQLite backup. The default smoke test uses the current binary across restarts and does not prove the older executable path.
+
+## Rehearse migration 11
+
+Build both the actual prior service and the guarded two-mailbox fallback with the pinned toolchain. Use the repository root and disposable paths after setup.
+
+```sh
+mkdir -p build/v10-src build/registry-fallback-src
+git archive 6853659 -- '*.roc' | tar -x -C build/v10-src
+git archive dfbc6c7 -- '*.roc' | tar -x -C build/registry-fallback-src
+mise exec -- roc build --opt=dev --output=build/v10 build/v10-src/main.roc
+mise exec -- roc build --opt=dev --output=build/registry-fallback build/registry-fallback-src/main.roc
+RELAY_PREVIOUS_BIN=build/v10 RELAY_FALLBACK_BIN=build/registry-fallback mise run check
+```
+
+The rehearsal uses a disposable WAL database, injects a conflicting table during upgrade, verifies DDL rollback, upgrades, refreshes an existing grant, replays a receipt, checks old-binary refusal and exercises a write through the compatible fallback. It then checks recovery on the current build, refusal to run a two-agent fallback after registration and an isolated pre-upgrade restore. The normal suite also installs a third synthetic caller, follows an explicit three-party handoff, exercises polling and signed delivery and races revocation against renewal.

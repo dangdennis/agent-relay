@@ -2,6 +2,8 @@
 
 Based on the [review of 4c6e0b8](v2-review.md). This is a proposal. No application code or database changes ship with this review. It updates the proposed order in [PLAN.md](../PLAN.md). Keep consumer validation as a separate release check.
 
+**Implementation update** — Activity and the dashboard shipped together in migration 10. [Registry and installation](agents.md) use migration 11, including the existing Rook OAuth storage extension point for one-use consent. The numbers and proposed Rook changes below reflect the original plan.
+
 **First implementation change** — append migration 10 for relay events and message correlation. Instrument the existing seven tools and worker before expanding access. Keep the first rollout on two principals. That gives us evidence of regressions before introducing a registry.
 
 ## Architecture and milestones

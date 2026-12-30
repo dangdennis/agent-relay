@@ -50,6 +50,15 @@ Audit :: [].{
 		Ok({})
 	}
 
+	# Elevated inspection is independent of mailbox membership. Never reuse
+	# this operation for an MCP read or an ordinary mailbox console.
+	inspect! : SQLite.Connection, Str, Str => Try({}, [Storage])
+	inspect! = |conn, owner, id| {
+		_seq : I64
+		_seq = SQLite.query(inspection_sql).one!(conn, { owner, id }) ? |_| Storage
+		Ok({})
+	}
+
 	# Fetch the event's target through the stored envelope, even on replay.
 	mutation! : SQLite.Connection, Str, Str, Str, Bool => Try({}, [Storage])
 	mutation! = |conn, owner, operation, message, replay| {
@@ -89,3 +98,8 @@ refusal_sql =
 	\\SELECT coalesce(c.trace_id,lower(hex(randomblob(16)))),c.message_id,'agent',:owner,c.recipient,
 	\\ 'permission.denied',:operation,'denied',:reason
 	\\FROM (SELECT 1) LEFT JOIN message_context c ON c.message_id=:hint AND (c.sender=:owner OR c.recipient=:owner)
+
+inspection_sql =
+	\\INSERT INTO relay_events(trace_id,message_id,actor_kind,actor,recipient,event_type,operation,outcome)
+	\\SELECT trace_id,message_id,'owner',:owner,recipient,'message.viewed','inspect','served'
+	\\FROM message_context WHERE message_id=:id RETURNING seq

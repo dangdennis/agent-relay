@@ -82,7 +82,8 @@ def csrf(body):
 sessions = {}
 
 
-def authorize(user, scopes=("mail:read", "mail:write")):
+def authorize(user, scopes=("mail:read", "mail:write"), *, browser="", agent="", enrollment="",
+              status=200, swap=False, exchange=True):
     callback = "https://agent.example/callback"
     cid = json.loads(
         http(
@@ -91,15 +92,17 @@ def authorize(user, scopes=("mail:read", "mail:write")):
             status=(201,),
         )[0]
     )["client_id"]
-    login, cookie = http("/login")
-    _, cookie = http(
-        "/login",
-        dict(username=user, password=env[user.upper() + "_PASSWORD"], _csrf=csrf(login)),
-        form=True,
-        cookie=cookie,
-        status=(302, 303),
-    )
-    sessions[user] = cookie
+    cookie = browser
+    if not browser:
+        login, cookie = http("/login")
+        _, cookie = http(
+            "/login",
+            dict(username=user, password=env[user.upper() + "_PASSWORD"], _csrf=csrf(login)),
+            form=True,
+            cookie=cookie,
+            status=(302, 303),
+        )
+        sessions[user] = cookie
     verifier = secrets.token_urlsafe(48)
     challenge = (
         base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -120,30 +123,27 @@ def authorize(user, scopes=("mail:read", "mail:write")):
     assert "Access goes to agent.example." in consent
     assert all(f'value="{scope}"' in consent for scope in scopes)
     assert 'value="deny"' in consent
+    answer = dict(answer="approve", scope=scopes, _csrf=csrf(consent))
+    if agent:
+        if status == 200:
+            assert 'value="enroll"' in consent and f'value="{agent}"' in consent
+        answer.update(answer="enroll", agent=agent, enrollment=enrollment)
     response, _ = http(
-        target,
-        dict(answer="approve", scope=scopes, _csrf=csrf(consent)),
-        cookie=current or cookie,
-        form=True,
+        target + ("&swap=1" if swap else ""), answer,
+        cookie=current or cookie, form=True, status=(status,),
     )
+    if status != 200:
+        return
     redirect = html.unescape(re.search('content="0;url=([^"]+)"', response)[1])
     query = parse_qs(urlsplit(redirect).query)
     assert query["state"] == ["test"]
-    token = json.loads(
-        http(
-            "/oauth/token",
-            dict(
-                client_id=cid,
-                grant_type="authorization_code",
-                code=query["code"][0],
-                redirect_uri=callback,
-                code_verifier=verifier,
-                resource=base + "/mcp",
-            ),
-            form=True,
-        )[0]
+    params = dict(
+        client_id=cid, grant_type="authorization_code", code=query["code"][0],
+        redirect_uri=callback, code_verifier=verifier, resource=base + "/mcp",
     )
-    return cid, token
+    if not exchange:
+        return params
+    return cid, json.loads(http("/oauth/token", params, form=True)[0])
 
 
 def rpc(token, method, params, **kwargs):
@@ -1066,38 +1066,242 @@ def check_traces(fixture):
                 assert marker not in audit
 
 
+def elevated_browser():
+    page, cookie = http("/manage", cookie=sessions["dot"])
+    _, elevated = http(
+        "/security", dict(action="activity", password=env["DUET_PASSWORD"], _csrf=csrf(page)),
+        form=True, cookie=cookie or sessions["dot"], status=(303,),
+    )
+    return elevated
+
+
+def check_handoff(dot, duet, atlas, browser, change, claim, msg, private):
+    """Link a summary to its source without giving the third party the original thread."""
+    related = dict(**claim, recipient="duet", body="Only this summary", key="handoff")
+    assert call(dot, "send_related", **dict(related, lease="bad")) is None
+    branch = call(dot, "send_related", **related)
+    assert branch and branch == call(dot, "send_related", **related)
+    assert call(dot, "send_related", **dict(related, key="duplicate")) is None
+    assert call(atlas, "get_thread", thread=branch["thread"]) == {"messages": []}
+    branch_item, = call(duet, "get_thread", thread=branch["thread"])["messages"]
+    change("routes", peer="duet", direction="receive")
+    other = call(duet, "send_message", recipient="atlas", body="Inspector check", key="other")
+    assert call(dot, "get_thread", thread=other["thread"]) == {"messages": []}
+    with database() as db:
+        trace, = db.execute("SELECT trace_id FROM relay_threads WHERE thread=?", (other["thread"],)).fetchone()
+    detail = "/manage/message?" + urlencode(dict(id=other["id"], trace=trace))
+    http(detail, cookie=sessions["dot"], status=(403,))
+    assert "Inspector check" in http(detail, cookie=browser)[0]
+    assert "atlas" in [p["id"] for p in call(duet, "list_peers", after="-")["peers"]]
+    branch_claim = call(duet, "claim_message", id=branch["id"], key="branch")
+    assert call(duet, "send_related", **branch_claim, recipient="atlas", body="stop", key="nested") is None
+    change("routes", peer="duet", direction="none")
+    assert branch_item["body"] == related["body"] and msg["id"] not in str(branch_item)
+    with database() as db:
+        parent, child = [db.execute("SELECT trace_id FROM relay_threads WHERE thread=?", (m["thread"],)).fetchone()[0]
+                         for m in (msg, branch)]
+        assert parent != child
+    for trace in (parent, child):
+        timeline = http("/manage?trace=" + trace, cookie=browser)[0]
+        assert msg["id"] in timeline and branch["id"] in timeline and "message.linked" in timeline
+        assert private["id"] not in timeline
+
+
+def check_push_revocation(dot, current, change):
+    """Require the callback challenge and prevent a late renewal from restoring access."""
+    probe, = call(current, "list_inbox")["messages"]
+    proof = call(current, "claim_message", id=probe["id"], key="verify")
+    assert call(current, "acknowledge_message", **proof, key="verified")
+    change("activate", 422)  # Push also needs a successful callback challenge.
+    subscription, sid = subscribe(current)
+    change("activate")
+    change("routes", peer="dot", direction="receive")
+    alternate = dict(subscription, delivery=dict(subscription["delivery"], url="https://events.example/alternate"))
+    assert "error" in rpc(current, "events/subscribe", alternate)
+    assert call(dot, "send_message", recipient="atlas", key="notify-atlas", body="Synthetic test")
+    wait_for_attempts(sid, ["204"])
+    with ThreadPoolExecutor(1) as pool:
+        with pause_callback("verification") as started:
+            renewal = pool.submit(rpc, current, "events/subscribe", subscription)
+            assert started.wait(timeout=6)
+            change("revoke")
+        assert "error" in renewal.result()
+
+
+def check_registry(binary, fixture):
+    with running(binary):
+        dot = authorize("dot")[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        private = call(dot, "send_message", recipient="duet", body="Private", key="original")
+        path = "/manage/agents"
+        http(path, token=dot, status=(303,))
+        http(path, cookie=sessions["dot"], status=(403,))
+        browser = elevated_browser()
+        index = http(path, cookie=browser)[0]
+        assert "Dot" in index and "Duet" in index and "Install agent" in index
+        wizard = http(path + "?install=1", cookie=browser)[0]
+        http(path, {"action": "register"}, form=True, cookie=browser, status=(403,))
+
+        def change(action, status=303, **fields):
+            fields.setdefault("id", "atlas")
+            return http(path, dict(action=action, _csrf=csrf(wizard), **fields),
+                        cookie=browser, form=True, status=(status,))[0]
+
+        def code(page):
+            raw = re.search(r'class="secret">([a-f0-9]{64})<', page)[1]
+            assert raw not in http(path + "?id=atlas", cookie=browser)[0]
+            return raw
+
+        def connect(raw, **options):
+            options.setdefault("browser", browser)
+            return authorize("dot", agent="atlas", enrollment=raw, **options)
+
+        profile = dict(provider="Custom", name="<Atlas>", transport="poll",
+                       capabilities="summary, coaching", peer="dot", direction="send")
+        change("register", 422, id="dot", **profile)
+        change("register", 422, id="../agent", **profile)
+        change("register", 422, **dict(profile, direction="invalid"))
+        page = change("register", 200, **profile)
+        assert "&lt;Atlas&gt;" in page and base + "/mcp" in page and "<Atlas>" not in page
+        raw = code(page)
+        change("register", 422, **profile)
+        change("activate", 422)
+        with database() as db:
+            digest, = db.execute("SELECT digest FROM agent_enrollments").fetchone()
+            assert digest == hashlib.sha256(raw.encode()).hexdigest()
+            assert db.execute("SELECT authenticated,verified FROM agents WHERE id='atlas'").fetchone() == (None, None)
+        connect(raw, status=403, browser="")
+        connect(raw, status=403, swap=True)
+        connect(raw, status=403, scopes=("mail:read",))
+        connect("0" * 64, status=403)
+        cid, creds = connect(raw)
+        connect(raw, status=403)
+        atlas = creds["access_token"]
+        http(path, token=atlas, status=(303,))
+        with database() as db:
+            assert db.execute("SELECT authenticated FROM agents WHERE id='atlas'").fetchone() == (None,)
+        assert call(atlas, "list_agents") == dict(self="atlas", status="testing")
+        assert call(atlas, "get_thread", thread=private["thread"]) is None
+        assert call(atlas, "send_message", recipient="dot", body="denied", key="blocked") is None
+        assert call(dot, "list_peers", after="-") is None
+        assert "events" not in rpc(atlas, "initialize", {"protocolVersion": "2025-11-25"})["result"]["capabilities"]
+        change("activate", 422)
+        probe, = call(atlas, "list_inbox")["messages"]
+        assert probe["recipient"] == "atlas" and "Synthetic" in probe["body"]
+        assert call(atlas, "claim_message", id=private["id"], key="guess") is None
+        lease = call(atlas, "claim_message", id=probe["id"], key="test")
+        assert lease and call(atlas, "claim_message", id=probe["id"], key="test") == lease
+        assert call(atlas, "acknowledge_message", id=probe["id"], lease="wrong", key="done") is None
+        change("activate", 422)
+        assert call(atlas, "acknowledge_message", **lease, key="done")["processed"]
+        change("activate")
+        assert call(atlas, "list_inbox") == {"messages": []}
+        assert [p["id"] for p in call(atlas, "list_peers", after="-")["peers"]] == ["dot"]
+        assert call(atlas, "get_thread", thread=private["thread"]) == {"messages": []}
+        assert call(atlas, "claim_message", id=private["id"], key="stolen") is None
+        request = dict(recipient="dot", key="chain", body="Synthetic summary")
+        assert call(atlas, "send_message", **request, sender="duet") is None
+        assert call(atlas, "send_message", **dict(request, recipient="duet")) is None
+        msg = call(atlas, "send_message", **request)
+        assert msg and call(atlas, "send_message", **request) == msg
+        assert call(duet, "get_thread", thread=msg["thread"]) == {"messages": []}
+        claim = call(dot, "claim_message", id=msg["id"], key="claim-third")
+        answer = dict(**claim, key="reply-third", body="Received")
+        assert call(dot, "reply_message", **answer) is None
+        change("routes", peer="dot", direction="both")
+        assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
+        assert [p["id"] for p in call(dot, "list_peers", after="-")["peers"]] == ["atlas", "duet"]
+        check_handoff(dot, duet, atlas, browser, change, claim, msg, private)
+        reply = call(dot, "reply_message", **answer)
+        assert reply and call(atlas, "list_inbox")["messages"][-1]["id"] == reply["id"]
+        assert call(duet, "list_inbox")["messages"][0]["id"] == private["id"]
+        change("routes", peer="dot", direction="none")
+        assert call(dot, "reply_message", **answer) is None
+        assert call(atlas, "send_message", **request) is None
+        change("suspend")
+        http("/mcp", {}, token=atlas, status=(403,))
+        change("resume")
+        change("profile", name="Atlas 2", capabilities="summary")
+        assert call(atlas, "list_agents")["status"] == "active"
+        control("duet", "read-only")
+        assert call(atlas, "claim_message", id=reply["id"], key="blocked") is None
+        control("duet", "read-write")
+    with running(fixture):
+        assert call(atlas, "list_agents")["self"] == "atlas"
+        replacement = code(change("rotate", 200, transport="poll"))
+        http("/mcp", {}, token=atlas, status=(401,))
+        http("/oauth/token", dict(client_id=cid, grant_type="refresh_token", refresh_token=creds["refresh_token"]),
+             form=True, status=(400,))
+        change("activate", 422)
+        with database() as db:
+            db.execute("UPDATE agent_enrollments SET expires=0")
+        connect(replacement, status=403)
+        pending = connect(code(change("rotate", 200, transport="poll")), exchange=False)
+        last = code(change("rotate", 200, transport="push"))
+        http("/oauth/token", pending, form=True, status=(400,))
+        current = connect(last)[1]["access_token"]
+        assert call(current, "list_agents")["status"] == "testing"
+        change("activate", 422)
+        check_push_revocation(dot, current, change)
+        assert call(dot, "send_message", recipient="atlas", key="revoked", body="denied") is None
+        change("resume", 422)
+        change("rotate", 422, transport="poll")
+        http("/mcp", {}, token=current, status=(401,))
+        assert call(dot, "list_agents")["peer"] == "duet"
+        with database() as db:
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            events = db.execute("SELECT * FROM relay_events").fetchall()
+            for sentinel in (atlas, raw, replacement, last, current, request["body"], lease["lease"]):
+                assert sentinel not in repr(events)
+            assert db.execute(
+                "SELECT count(DISTINCT trace_id),count(*) FROM relay_events "
+                "WHERE event_type='message.sent' AND message_id IN (?,?)", (msg["id"],reply["id"])
+            ).fetchone() == (1, 2)
+            assert db.execute("SELECT count(*) FROM agent_probes").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM subscriptions").fetchone() == (0,)
+
+
 def check_rollback(previous, binary, fallback, work):
     """Exercise a real older executable only when explicitly provided."""
     send = dict(recipient="duet", key="upgrade", body="Before migration")
     with running(previous, crash=True):
-        dot = authorize("dot")[1]["access_token"]
+        cid, tokens = authorize("dot")
+        dot = tokens["access_token"]
         duet = authorize("duet")[1]["access_token"]
         root = call(dot, "send_message", **send)
         with database() as db:
             version = db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0]
-            if version != 9:
+            if version not in (9, 10):
                 return
             before = db.execute("SELECT * FROM receipts").fetchall()
             # Save a consistent backup even when WAL frames have not checkpointed.
             with closing(sqlite3.connect(work / "snapshot.sqlite3")) as copy:
                 db.backup(copy)
 
-    # Fail partway through migration 10. No new tables or history may leak out.
+    # A late DDL conflict must roll back all objects in the failing migration.
+    conflict, first = ("agent_routes", "agents") if version == 10 else ("relay_threads", "relay_events")
     with database() as db:
-        db.execute("CREATE TABLE relay_threads(test INTEGER)")
+        db.execute(f"CREATE TABLE {conflict}(test INTEGER)")
     expect_start_failure(binary)
     with database() as db:
-        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='relay_events'").fetchall()
-        assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (9,)
-        db.execute("DROP TABLE relay_threads")
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (first,)).fetchall()
+        assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (version,)
+        db.execute(f"DROP TABLE {conflict}")
     with running(binary), database() as db:
         assert db.execute("SELECT * FROM receipts").fetchall() == before
-        assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (10,)
+        assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (11,)
         trace, source = db.execute(
             "SELECT trace_id,source FROM relay_events WHERE message_id=?", (root["id"],)
         ).fetchone()
-        assert source == "history"
+        assert source == ("live" if version == 10 else "history")
         assert call(dot, "send_message", **send) == root
+        restored_dot = dot
+        refreshed = json.loads(http(
+            "/oauth/token", dict(client_id=cid, grant_type="refresh_token", refresh_token=tokens["refresh_token"]),
+            form=True,
+        )[0])
+        dot = refreshed["access_token"]
+        assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
         claim = call(duet, "claim_message", id=root["id"], key="claim")
         reply = call(duet, "reply_message", **claim, body="After migration", key="reply")
     expect_start_failure(previous)
@@ -1113,15 +1317,26 @@ def check_rollback(previous, binary, fallback, work):
             "SELECT DISTINCT trace_id FROM relay_events WHERE message_id IS NOT NULL"
         ).fetchall() == [(trace,)]
         assert db.execute("SELECT count(*) FROM relay_events WHERE event_type='message.sent'").fetchone() == (2,)
-    # A pre-upgrade snapshot is the only safe way back to v9. Keep both files.
+        assert db.execute("SELECT id FROM agents ORDER BY id").fetchall() == [("dot",), ("duet",)]
+        assert db.execute("SELECT * FROM agent_routes ORDER BY sender").fetchall() == [("dot", "duet"), ("duet", "dot")]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        if fallback != binary:
+            # A two-mailbox fallback must refuse a wider directory.
+            db.execute("INSERT INTO agents(id,name,provider,transport,status) "
+                       "VALUES('extra','Extra','Custom','poll','testing')")
+    if fallback != binary:
+        expect_start_failure(fallback)
+    # A pre-upgrade snapshot is the only safe way back to the old schema.
     with running(previous, RELAY_DB=str(work / "snapshot.sqlite3")):
-        assert call(dot, "send_message", **send) == root
+        assert call(restored_dot, "send_message", **send) == root
         assert call(duet, "list_inbox")["messages"][0]["body"] == send["body"]
 
 
 def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
     previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
+    env["RELAY_DB"] = str(fixture.parent / "registry.sqlite3")
+    check_registry(binary, fixture)
     env["RELAY_DB"] = str(fixture.parent / "dashboard.sqlite3")
     check_dashboard(binary)
     env["RELAY_DB"] = str(fixture.parent / "traces.sqlite3")
@@ -1167,7 +1382,7 @@ def run(fixture):
         check_disconnect_and_logout(duet)
         check_revocation(cid, creds, sub)
     print(
-        "PASS tracing, dashboard, SSE, owner controls, encryption, retention, OAuth, scopes, "
+        "PASS registry, scoped routes, enrollment, isolated delivery tests, tracing, dashboard, SSE, owner controls, encryption, retention, OAuth, scopes, "
         "signed events, retry, rotation, restart, replay, leases, replies, review, budgets and revocation"
     )
 

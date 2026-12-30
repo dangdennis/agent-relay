@@ -73,7 +73,7 @@ Store :: [].{
 			owner = actor.owner
 			conn = SQLite.within(tx)
 			active : I64
-			active = SQLite.query("SELECT count(*) FROM relay_grants WHERE id=:grant AND owner=:owner AND expires>unixepoch() AND suspended=0").one!(conn, actor) ? |_| Storage
+			active = SQLite.query("SELECT count(*) FROM agent_grants WHERE ${Security.live} AND status='active'").one!(conn, actor) ? |_| Storage
 			if active != 1 {
 				return Err(Refused("disabled", "Mailbox access disabled."))
 			}
@@ -100,11 +100,11 @@ Store :: [].{
 		|tx| {
 			conn = SQLite.within(tx)
 			rows : List(Message)
-			rows = SQLite.query(inspect_sql).all!(conn, { owner, id, trace }) ? |_| Storage
+			rows = SQLite.query(inspect_sql).all!(conn, { id, trace }) ? |_| Storage
 			match decrypt!(vault, rows)?.first() {
 				Err(_) => Ok(None)
 				Ok(msg) => {
-					Audit.disclose!(conn, owner, "console", [msg.id])?
+					Audit.inspect!(conn, owner, msg.id)?
 					evidence : { delivery : Str, policy : Str }
 					evidence = SQLite.query(evidence_sql).one!(conn, { id: id }) ? |_| Storage
 					Ok(Some({ message: msg, delivery: evidence.delivery, policy: evidence.policy }))
@@ -114,14 +114,15 @@ Store :: [].{
 	)
 
 	Error : [Storage, Refused(Str, Str)]
-	Mutation : [Send(Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
+	Mutation : [Send(Str, Str), Related(Str, Str, Str, Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
 
-	write! : Sqlite.Db, Vault, Security.Grant, Str, Str, Mutation => Try(JsonValue, Error)
-	write! = |db, vault, actor, dest, key, mutation| {
+	write! : Sqlite.Db, Vault, Security.Grant, Str, Mutation => Try(JsonValue, Error)
+	write! = |db, vault, actor, key, mutation| {
 		owner = actor.owner
 		# Preserve the serialized v1 fingerprint, including unused fields, across upgrades.
 		(op, recipient, body, id, lease) = match mutation {
-			Send(text) => ("send_message", dest, text, "", "")
+			Related(message, token, dest, text) => ("send_related", dest, text, message, token)
+			Send(dest, text) => ("send_message", dest, text, "", "")
 			Claim(message) => ("claim_message", "", "", message, "")
 			Reply(message, token, text) => ("reply_message", "", text, message, token)
 			Acknowledge(message, token) => ("acknowledge_message", "", "", message, token)
@@ -148,13 +149,19 @@ Store :: [].{
 					Some(row) if row.fingerprint == fingerprint => (row.result, True)
 					Some(_) => return Err(Refused("key_conflict", "Key already used with different input."))
 					None => {
-						created = apply!(tx, vault, owner, dest, fresh.to_str(), mutation)?
+						created = apply!(tx, vault, owner, fresh.to_str(), mutation)?
 						SQLite.query("INSERT INTO receipts(actor,op,key,fingerprint,result) VALUES(:owner,:op,:key,:fingerprint,:result)").execute!(conn, { owner, op, key, fingerprint, result: created }) ? |_| Storage
 						(created, False)
 					}
 				}
 				value = JsonValue.parse(result) ? |_| Storage
 				message = (value.get("id") ?? Null).as_str() ? |_| Storage
+				# A saved send or reply is still subject to its original route.
+				if replay and (op == "send_message" or op == "send_related" or op == "reply_message") {
+					target : Str
+					target = SQLite.query("SELECT recipient FROM messages WHERE id=:message AND sender=:owner").one!(conn, { message, owner }) ? |_| Storage
+					allowed!(conn, owner, target)?
+				}
 				Audit.mutation!(conn, owner, op, message, replay)?
 				Ok(value)
 			},
@@ -207,7 +214,7 @@ evidence_sql =
 inspect_sql =
 	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,${visible_body},created,
 	\\${effective_state}
-	\\FROM messages m WHERE id=:id AND (sender=:owner OR recipient=:owner)
+	\\FROM messages m WHERE id=:id
 	\\AND thread=(SELECT thread FROM relay_threads WHERE trace_id=:trace)
 
 thread_sql =
@@ -216,9 +223,26 @@ thread_sql =
 	\\FROM messages m WHERE thread=:thread AND (recipient=:owner OR sender=:owner)
 	\\ORDER BY rowid LIMIT 50
 
-apply! : Sqlite.Transaction, Vault, Str, Str, Str, Store.Mutation => Try(Str, Store.Error)
-apply! = |tx, vault, owner, dest, fresh, mutation| match mutation {
-	Send(body) => insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread: fresh, parent: "" }, body)
+apply! : Sqlite.Transaction, Vault, Str, Str, Store.Mutation => Try(Str, Store.Error)
+apply! = |tx, vault, owner, fresh, mutation| match mutation {
+	Send(dest, body) => insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread: fresh, parent: "" }, body)
+	Related(id, lease, dest, body) => {
+		# Each recipient gets its own envelope and trace. Only the owner journal
+		# connects the two. A handoff never closes or exposes the source claim.
+		conn = SQLite.within(tx)
+		source : [Some(Str), None]
+		source = SQLite.query(source_sql).optional!(conn, { id, owner, lease, dest }) ? |_| Storage
+		cause = match source {
+			None => return Err(Refused("unavailable", "A fresh claimed root without a prior handoff is required."))
+			Some(event) => event
+		}
+		result = insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread: fresh, parent: "" }, body)?
+		handoff : Str
+		handoff = SQLite.query(handoff_sql).one!(conn, { cause, id, dest }) ? |_| Storage
+		_seq : I64
+		_seq = SQLite.query(link_sql).one!(conn, { handoff, id, fresh }) ? |_| Storage
+		Ok(result)
+	}
 	Claim(id) => {
 		acquired : [Some(Str), None]
 		acquired = SQLite.query(claim_sql).optional!(SQLite.within(tx), { owner, id, lease: fresh }) ? |_| Storage
@@ -228,8 +252,8 @@ apply! = |tx, vault, owner, dest, fresh, mutation| match mutation {
 		}
 	}
 	Reply(id, lease, body) => {
-		thread = complete!(tx, owner, id, lease)?
-		insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread, parent: id }, body)
+		parent = complete!(tx, owner, id, lease)?
+		insert!(tx, vault, { sender: owner, recipient: parent.sender, id: fresh, thread: parent.thread, parent: id }, body)
 	}
 	Acknowledge(id, lease) => {
 		_ = complete!(tx, owner, id, lease)?
@@ -245,15 +269,15 @@ claim_sql =
 complete_sql =
 	\\UPDATE messages SET state='processed',processed_at=unixepoch(),lease=NULL,until_at=NULL
 	\\WHERE id=:id AND recipient=:owner AND state='claimed' AND lease=:lease AND until_at>unixepoch()
-	\\RETURNING thread
+	\\RETURNING thread,sender
 
-complete! : Sqlite.Transaction, Str, Str, Str => Try(Str, Store.Error)
+complete! : Sqlite.Transaction, Str, Str, Str => Try({ thread : Str, sender : Str }, Store.Error)
 complete! = |tx, owner, id, lease| {
-	completed : [Some(Str), None]
+	completed : [Some({ thread : Str, sender : Str }), None]
 	completed = SQLite.query(complete_sql).optional!(SQLite.within(tx), { owner, id, lease }) ? |_| Storage
 	match completed {
 		None => Err(Refused("lease", "Missing, expired or stale claim."))
-		Some(thread) => Ok(thread)
+		Some(parent) => Ok(parent)
 	}
 }
 
@@ -267,6 +291,7 @@ insert! : Sqlite.Transaction, Vault, Vault.Envelope, Str => Try(Str, Store.Error
 insert! = |tx, vault, envelope, body| {
 	{ id, thread, parent, sender, recipient } = envelope
 	conn = SQLite.within(tx)
+	allowed!(conn, sender, recipient)?
 	limited : I64
 	limited = SQLite.query(budget_sql).one!(conn, { thread, sender, root: if (parent.is_empty()) 1.I64 else 0.I64 }) ? |_| Storage
 	if limited != 0 {
@@ -290,3 +315,31 @@ decrypt! = |vault, rows| {
 	}
 	Ok($result)
 }
+
+allowed! : SQLite.Connection, Str, Str => Try({}, Store.Error)
+allowed! = |conn, sender, recipient| {
+	if Security.permitted!(conn, sender, recipient)? {
+		Ok({})
+	} else {
+		Err(Refused("recipient", "Recipient is not permitted."))
+	}
+}
+
+# Limit related sends to one hop and one branch per root. Check both sides of the link
+# in the same immediate transaction as the insert.
+source_sql =
+	\\SELECT e.event_id FROM messages m JOIN relay_events e ON e.message_id=m.id AND e.event_type='message.claimed'
+	\\WHERE m.id=:id AND m.recipient=:owner AND m.lease=:lease AND m.state='claimed' AND m.until_at>unixepoch()
+	\\ AND m.parent IS NULL AND m.sender<>:dest
+	\\ AND NOT EXISTS(SELECT 1 FROM relay_events h WHERE h.message_id=m.id AND h.event_type IN ('message.linked','message.handoff'))
+	\\ORDER BY e.seq DESC LIMIT 1
+
+link_sql =
+	\\INSERT INTO relay_events(trace_id,message_id,parent_event_id,parent_message_id,actor_kind,actor,recipient,event_type,operation,outcome)
+	\\SELECT trace_id,message_id,:handoff,:id,'agent',sender,recipient,'message.linked','send_related','linked'
+	\\FROM message_context WHERE message_id=:fresh RETURNING seq
+
+handoff_sql =
+	\\INSERT INTO relay_events(trace_id,message_id,parent_event_id,actor_kind,actor,recipient,event_type,operation,outcome)
+	\\SELECT trace_id,message_id,:cause,'agent',recipient,:dest,'message.handoff','send_related','linked'
+	\\FROM message_context WHERE message_id=:id RETURNING event_id
