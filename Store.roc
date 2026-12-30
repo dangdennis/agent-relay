@@ -100,17 +100,15 @@ Store :: [].{
 				}
 				saved : [Some({ fingerprint : Str, result : Str }), None]
 				saved = SQLite.query("SELECT fingerprint,result FROM receipts WHERE actor=:owner AND op=:op AND key=:key").optional!(conn, { owner, op, key }) ? |_| Storage
-				match saved {
-					Some(row) => {
-						if row.fingerprint != fingerprint {
-							return Err(Refused("Key already used with different input."))
-						}
-						return JsonValue.parse(row.result).map_err(|_| Storage)
+				result = match saved {
+					Some(row) if row.fingerprint == fingerprint => row.result
+					Some(_) => return Err(Refused("Key already used with different input."))
+					None => {
+						created = apply!(tx, vault, owner, dest, fresh.to_str(), mutation)?
+						SQLite.query("INSERT INTO receipts(actor,op,key,fingerprint,result) VALUES(:owner,:op,:key,:fingerprint,:result)").execute!(conn, { owner, op, key, fingerprint, result: created }) ? |_| Storage
+						created
 					}
-					None => {}
 				}
-				result = apply!(tx, vault, owner, dest, fresh.to_str(), mutation)?
-				SQLite.query("INSERT INTO receipts(actor,op,key,fingerprint,result) VALUES(:owner,:op,:key,:fingerprint,:result)").execute!(conn, { owner, op, key, fingerprint, result }) ? |_| Storage
 				JsonValue.parse(result).map_err(|_| Storage)
 			},
 		)
@@ -144,10 +142,13 @@ effective_state =
 	\\        CASE WHEN attempts>=5 THEN 'review' ELSE 'pending' END
 	\\        ELSE m.state END AS state
 
+claimable =
+	\\recipient=:owner AND attempts<5
+	\\  AND (state='pending' OR (state='claimed' AND until_at<=unixepoch()))
+
 inbox_sql =
 	\\SELECT id,thread,coalesce(parent,'') AS parent,sender,recipient,body,created,'pending' AS state
-	\\FROM messages WHERE recipient=:owner AND attempts<5
-	\\  AND (state='pending' OR (state='claimed' AND until_at<=unixepoch()))
+	\\FROM messages WHERE ${claimable}
 	\\ORDER BY rowid LIMIT :cap
 
 thread_sql =
@@ -158,7 +159,7 @@ thread_sql =
 
 apply! : Sqlite.Transaction, Vault, Str, Str, Str, Store.Mutation => Try(Str, Store.Error)
 apply! = |tx, vault, owner, dest, fresh, mutation| match mutation {
-	Send(body) => insert!(tx, vault, { owner, dest, id: fresh, topic: fresh, parent: "", body })
+	Send(body) => insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread: fresh, parent: "" }, body)
 	Claim(id) => {
 		acquired : [Some(Str), None]
 		acquired = SQLite.query(claim_sql).optional!(SQLite.within(tx), { owner, id, lease: fresh }) ? |_| Storage
@@ -168,8 +169,8 @@ apply! = |tx, vault, owner, dest, fresh, mutation| match mutation {
 		}
 	}
 	Reply(id, lease, body) => {
-		topic = complete!(tx, owner, id, lease)?
-		insert!(tx, vault, { owner, dest, id: fresh, topic, parent: id, body })
+		thread = complete!(tx, owner, id, lease)?
+		insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread, parent: id }, body)
 	}
 	Acknowledge(id, lease) => {
 		_ = complete!(tx, owner, id, lease)?
@@ -179,8 +180,7 @@ apply! = |tx, vault, owner, dest, fresh, mutation| match mutation {
 
 claim_sql =
 	\\UPDATE messages SET state='claimed',lease=:lease,until_at=unixepoch()+600,attempts=attempts+1
-	\\WHERE recipient=:owner AND id=:id AND attempts<5
-	\\  AND (state='pending' OR (state='claimed' AND until_at<=unixepoch()))
+	\\WHERE id=:id AND ${claimable}
 	\\RETURNING id
 
 complete_sql =
@@ -194,28 +194,29 @@ complete! = |tx, owner, id, lease| {
 	completed = SQLite.query(complete_sql).optional!(SQLite.within(tx), { owner, id, lease }) ? |_| Storage
 	match completed {
 		None => Err(Refused("Missing, expired or stale claim."))
-		Some(topic) => Ok(topic)
+		Some(thread) => Ok(thread)
 	}
 }
 
 budget_sql =
-	\\SELECT (SELECT count(*) FROM messages WHERE thread=:topic AND created>unixepoch()-86400)>=8
-	\\    OR (SELECT count(*) FROM messages WHERE sender=:owner AND created>unixepoch()-3600)>=30
+	\\SELECT (SELECT count(*) FROM messages WHERE thread=:thread AND created>unixepoch()-86400)>=8
+	\\    OR (SELECT count(*) FROM messages WHERE sender=:sender AND created>unixepoch()-3600)>=30
 	\\    OR (:root=1 AND (SELECT count(*) FROM messages
-	\\        WHERE sender=:owner AND parent IS NULL AND created>unixepoch()-86400)>=20)
+	\\        WHERE sender=:sender AND parent IS NULL AND created>unixepoch()-86400)>=20)
 
-insert! : Sqlite.Transaction, Vault, { id : Str, topic : Str, parent : Str, owner : Str, dest : Str, body : Str } => Try(Str, Store.Error)
-insert! = |tx, vault, msg| {
+insert! : Sqlite.Transaction, Vault, Vault.Envelope, Str => Try(Str, Store.Error)
+insert! = |tx, vault, envelope, body| {
+	{ id, thread, parent, sender, recipient } = envelope
 	conn = SQLite.within(tx)
 	limited : I64
-	limited = SQLite.query(budget_sql).one!(conn, { topic: msg.topic, owner: msg.owner, root: if (msg.parent.is_empty()) 1.I64 else 0.I64 }) ? |_| Storage
+	limited = SQLite.query(budget_sql).one!(conn, { thread, sender, root: if (parent.is_empty()) 1.I64 else 0.I64 }) ? |_| Storage
 	if limited != 0 {
 		return Err(Refused("Conversation or sender budget reached. Ask the owner to review."))
 	}
-	sealed = vault.seal!({ id: msg.id, thread: msg.topic, parent: msg.parent, sender: msg.owner, recipient: msg.dest }, msg.body)?
-	SQLite.query("INSERT INTO messages(id,thread,parent,sender,recipient,body) VALUES(:id,:topic,nullif(:parent,''),:owner,:dest,:body)").execute!(conn, { ..msg, body: sealed }) ? |_| Storage
-	Events.enqueue!(tx, msg.dest, msg.id) ? |_| Storage
-	Ok(Json.to_str({ id: msg.id, thread: msg.topic }))
+	sealed = vault.seal!(envelope, body)?
+	SQLite.query("INSERT INTO messages(id,thread,parent,sender,recipient,body) VALUES(:id,:thread,nullif(:parent,''),:sender,:recipient,:sealed)").execute!(conn, { id, thread, parent, sender, recipient, sealed }) ? |_| Storage
+	Events.enqueue!(tx, recipient, id) ? |_| Storage
+	Ok(Json.to_str({ id, thread }))
 }
 
 decrypt! = |vault, rows| {
