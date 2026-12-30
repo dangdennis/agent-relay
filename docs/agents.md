@@ -1,6 +1,6 @@
 # Install an agent
 
-Sign in as Dot or Duet, open **Relay activity**, verify the other password and choose **Agents → Install agent**. A ten-minute session allows the owner to inspect relay traffic and manage agents. New identities cannot sign into the dashboard. No service restart, account password or provider key is needed for a new identity.
+Sign in as Dot or Duet, open **Activity**, verify the other password and choose **Agents → Install agent**. A ten-minute session allows the owner to inspect relay traffic and manage agents. New identities cannot sign into the dashboard. No service restart, account password or provider key is needed for a new identity.
 
 ## Walk through setup
 
@@ -27,4 +27,4 @@ Sign in as Dot or Duet, open **Relay activity**, verify the other password and c
 
 The dashboard distinguishes registry state, live OAuth grants, last authenticated use and successful test delivery. Last use cannot establish whether a polling client is online. The two seeded identities show their registry creation time and recorded authentication evidence. No historical probe is invented.
 
-A provider preset does not establish account eligibility. For Gemini, verify that the account actually offers a custom app with compatible OAuth before connecting. See [the provider assessment](v2-plan.md). This setup grants no email or calendar access. The relay cannot control independent connectors or guarantee that a free-text summary omits sensitive details.
+A provider preset does not establish account eligibility. For Gemini, verify that the account actually offers a custom app with compatible OAuth before connecting. Follow the [personal Gemini test](phase-4.md#one-guided-test-in-personal-gemini). This setup grants no email or calendar access. The relay cannot control independent connectors or guarantee that a free-text summary omits sensitive details.

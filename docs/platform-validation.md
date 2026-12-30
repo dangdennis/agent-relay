@@ -16,8 +16,20 @@
 | Refresh, restart, retry, revocation | Untested on consumer hosts |
 | Unchanged calendar and no API charges | Untested |
 
+## Personal Gemini
+
+Follow the [Phase 4 test](phase-4.md#one-guided-test-in-personal-gemini) with an isolated identity and no peers. Keep the results separate from the Dot and Duet tests.
+
+| Gate | Result |
+| --- | --- |
+| Custom apps on this personal account | Unverified |
+| Public OAuth registration and identity | Unverified |
+| Interactive retrieval, claim and acknowledgement | Unverified |
+| Renewal after access expiry | Unverified |
+| Unattended writes | Unverified. Google documents confirmation for writes. |
+
 ## Automated evidence
 
-A native Linux build using the published Rook 0.3.1 libraries passed `tests/smoke.py` with two synthetic OAuth clients. The test uses real HTTP, an on-disk database, process death and restart, concurrent claims, scope restrictions, duplicate sends and replies, lease expiry, review, conversation limits, subscription expiry, refresh and revocation. It also simulates a decision sent from the coach to the planner and checks that replaying the acknowledgement leaves exactly one message in the thread.
+The native Linux build passed `tests/smoke.py` with synthetic Dot, Duet and a third OAuth client. The third client has a separate enrollment code, identity check, isolated delivery test, route restrictions, credential rotation and revocation. The test uses real HTTP, an on-disk database, process death and restart, concurrent claims, scope restrictions, duplicate sends and replies, lease expiry, review, conversation limits, subscription expiry, refresh and revocation. It also simulates a decision sent from the coach to the planner and checks that replaying the acknowledgement leaves exactly one message in the thread.
 
 The production binary rejects unsafe destinations. A separate test build redirects synthetic callbacks to loopback. The receiver checks signatures, key rotation and the event payload. Tests pause verification during competing renewals and unsubscribes, and check that `refreshBefore` respects grant expiry. A delayed HTTP 410 can remove only the subscription version that received it. Rook tests mixed public and private DNS answers, challenge rejection and legacy credential decryption. No real consumer run is implied.
