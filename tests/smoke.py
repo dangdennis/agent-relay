@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,7 +33,28 @@ env = dict(
     DUET_PASSWORD=secrets.token_hex(20),
     SECRET_KEY=secrets.token_hex(32),
     WEBHOOK_ENCRYPTION_KEY=secrets.token_hex(32),
+    MESSAGE_ENCRYPTION_KEY=secrets.token_hex(32),
 )
+
+
+@contextmanager
+def database():
+    # A SQLite transaction alone leaves the connection open.
+    with closing(sqlite3.connect(env["RELAY_DB"])) as db, db:
+        yield db
+
+
+def wait_for_rows(db, query, params=(), *, minimum=1):
+    """Wait for the worker, keeping the last result and job state on timeout."""
+    deadline = time.monotonic() + 6
+    while True:
+        rows = db.execute(query, params).fetchall()
+        if len(rows) >= minimum:
+            return rows
+        if time.monotonic() >= deadline:
+            jobs = db.execute("SELECT stage,state,error FROM rook_jobs").fetchall()
+            raise AssertionError((query, rows, jobs))
+        time.sleep(0.1)
 
 
 def http(path, data=None, *, form=False, cookie="", token="", status=(200,), headers=None):
@@ -138,10 +159,10 @@ def call(token, name, **args):
 
 
 @contextmanager
-def running(binary, *, crash=False):
+def running(binary, *, crash=False, **settings):
     p = subprocess.Popen(
         [str(Path(binary).resolve())],
-        env=env,
+        env=env | settings,
         cwd=Path(env["RELAY_DB"]).parent,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL if not os.environ.get("RELAY_TEST_LOG") else None,
@@ -208,7 +229,7 @@ def subscribe(duet):
     wrong = dict(sub, delivery=dict(delivery, url="https://events.example/reject"))
     assert rpc(duet, "events/subscribe", wrong)["error"]["code"] == -32015
     assert "Active inbox subscriptions · 0" in console("duet")
-    with sqlite3.connect(env["RELAY_DB"]) as db:
+    with database() as db:
         assert db.execute("SELECT count(*) FROM subscriptions").fetchone() == (0,)
     subscription = rpc(duet, "events/subscribe", sub)
     assert "result" in subscription, subscription
@@ -229,26 +250,19 @@ def check_delivery(dot, sid):
     assert msg and msg == call(dot, "send_message", **send)
     assert call(dot, "send_message", **dict(send, body="different")) is None
     wait_for_attempts(sid, ["204"])
-    with sqlite3.connect(env["RELAY_DB"]) as db:
+    with database() as db:
         (sealed,) = db.execute("select sealed from subscriptions").fetchone()
         assert "whsec" not in sealed and "example" not in sealed
     return send, msg
 
 
 def wait_for_attempts(sid, expected):
-    with sqlite3.connect(env["RELAY_DB"]) as db:
-        for _ in range(60):
-            rows = db.execute(
-                "SELECT status FROM delivery_attempts WHERE sid=? ORDER BY rowid", (sid,)
-            )
-            attempts = [row[0] for row in rows]
-            if len(attempts) >= len(expected):
-                break
-            time.sleep(0.1)
-        assert attempts == expected, (
-            attempts,
-            db.execute("SELECT state,error FROM rook_jobs").fetchall(),
+    with database() as db:
+        rows = wait_for_rows(
+            db, "SELECT status FROM delivery_attempts WHERE sid=? ORDER BY rowid",
+            (sid,), minimum=len(expected),
         )
+        assert [row[0] for row in rows] == expected, rows
 
 
 @contextmanager
@@ -288,7 +302,7 @@ def console(user):
 def check_subscriptions(duet, sub, sid):
     assert "Active inbox subscriptions · 1 · Next expiry" in console("duet")
     assert "Active inbox subscriptions · 0" in console("dot")
-    with sqlite3.connect(env["RELAY_DB"]) as db:
+    with database() as db:
         db.execute("UPDATE subscriptions SET expires=0 WHERE sid=?", (sid,))
     assert "Active inbox subscriptions · 0" in console("duet")
     assert sid == rpc(duet, "events/subscribe", sub)["result"]["id"]
@@ -312,7 +326,7 @@ def check_subscriptions(duet, sub, sid):
 
 
 def expire(message_id):
-    with sqlite3.connect(env["RELAY_DB"]) as db:
+    with database() as db:
         db.execute("UPDATE messages SET until_at=0 WHERE id=?", (message_id,))
 
 
@@ -328,6 +342,7 @@ def check_exchange(dot, duet, msg):
     claim = next(r for r in results if r)
     expire(msg["id"])
     assert call(dot, "get_thread", thread=msg["thread"])["messages"][0]["state"] == "pending"
+    assert [m["id"] for m in call(duet, "list_inbox")["messages"]] == [msg["id"]]
     assert call(duet, "acknowledge_message", **claim, key="expired") is None
     replacement = call(duet, "claim_message", id=msg["id"], key="replacement")
     assert replacement and replacement != claim
@@ -404,7 +419,7 @@ def check_budget(dot, duet):
 
 def check_revocation(cid, creds, sub):
     # A subscription may never promise delivery beyond the OAuth grant.
-    with sqlite3.connect(env["RELAY_DB"]) as db:
+    with database() as db:
         deadline = db.execute(
             "UPDATE rook_oauth_connections SET expires=unixepoch()+120 WHERE client=? "
             "RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch')",
@@ -423,7 +438,7 @@ def check_revocation(cid, creds, sub):
     http("/oauth/revoke", dict(client_id=cid, token=renewed["refresh_token"]), form=True)
     http("/mcp", {}, token=renewed["access_token"], status=(401,))
     assert "Active inbox subscriptions · 0" in console("dot")
-    with sqlite3.connect(env["RELAY_DB"]) as db:
+    with database() as db:
         assert db.execute("select count(*) from subscriptions").fetchone() == (0,)
         assert db.execute("pragma integrity_check").fetchone() == ("ok",)
 
@@ -509,7 +524,7 @@ def check_unsafe_destinations(duet):
 
 
 def age_exchange(root, child):
-    with sqlite3.connect(env["RELAY_DB"]) as db:
+    with database() as db:
         # On v6 the child and the terminal receipt are the completion clocks.
         then = db.execute("SELECT unixepoch('now','-31 days')").fetchone()[0]
         db.execute("UPDATE messages SET created=?", (then - 86400,))
@@ -554,7 +569,7 @@ def check_retention(previous, binary):
         assert ack["processed"] and late
 
     then, receipts, legacy = age_exchange(root, child)
-    with running(binary), sqlite3.connect(env["RELAY_DB"]) as db:
+    with running(binary), database() as db:
         assert db.execute(
             "SELECT id,parent,body,processed_at,redacted_at IS NOT NULL,attempts "
             "FROM messages WHERE thread=? ORDER BY rowid", (root["thread"],)
@@ -619,13 +634,7 @@ def check_live_retention(db, dot, duet, late):
     db.execute("DELETE FROM rook_jobs WHERE stage='retention'")
     db.commit()
     assert call(dot, "send_message", recipient="duet", key="wake", body="Still needed")
-    completed = "SELECT 1 FROM rook_jobs WHERE stage='retention' AND state='complete'"
-    for _ in range(60):
-        if db.execute(completed).fetchone():
-            break
-        time.sleep(0.1)
-    else:
-        raise AssertionError("retention worker did not clear the expired body")
+    wait_for_rows(db, "SELECT 1 FROM rook_jobs WHERE stage='retention' AND state='complete'")
     assert db.execute(
         "SELECT body,redacted_at> ? FROM messages WHERE id=?", (earlier, late["id"])
     ).fetchone() == ("", 1)
@@ -638,44 +647,45 @@ def check_live_retention(db, dot, duet, late):
     ).fetchone() == (2,)
 
 
-def expect_start_failure(binary):
-    result = subprocess.run([str(Path(binary).resolve())], env=env, capture_output=True, timeout=10)
+def expect_start_failure(binary, **settings):
+    config = env | settings
+    result = subprocess.run([str(Path(binary).resolve())], env=config, capture_output=True, timeout=10)
     assert result.returncode != 0
-    for name, value in env.items():
+    for name, value in config.items():
         if value and ("PASSWORD" in name or "KEY" in name):
             assert value.encode() not in result.stderr + result.stdout
 
 
 def check_encryption(previous, binary):
     request = dict(recipient="duet", key="original", body="Private fixture 🔒")
-    with running(previous, crash=True):
+    with running(previous, crash=True, MESSAGE_ENCRYPTION_KEY=""):
         dot = authorize("dot")[1]["access_token"]
         duet = authorize("duet")[1]["access_token"]
         root = call(dot, "send_message", **request)
 
     # Interrupt the migration after the body writes but before the key commits.
-    with sqlite3.connect(env["RELAY_DB"]) as db:
+    with database() as db:
         if db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0] < 8:
             db.execute(
                 "CREATE TRIGGER interrupt_migration AFTER UPDATE OF body ON messages "
                 "BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END"
             )
             db.commit()
-            expect_start_failure(binary)
+            expect_start_failure(binary, MESSAGE_ENCRYPTION_KEY="")
             assert db.execute("SELECT body FROM messages").fetchone() == (request["body"],)
             assert db.execute("SELECT mode,wrapped FROM message_key").fetchone() == ("new", "")
             db.execute("DROP TRIGGER interrupt_migration")
 
     def read_key():
-        with sqlite3.connect(env["RELAY_DB"]) as db:
+        with database() as db:
             return db.execute("SELECT mode,wrapped FROM message_key").fetchone()
 
-    with running(binary):
+    with running(binary, MESSAGE_ENCRYPTION_KEY=""):
         assert read_key()[0] == "bootstrap"
         assert call(duet, "list_inbox")["messages"][0]["body"] == request["body"]
         assert call(dot, "send_message", **request) == root
         other = call(dot, "send_message", **dict(request, key="duplicate-text"))
-        with sqlite3.connect(env["RELAY_DB"]) as db:
+        with database() as db:
             bodies = dict(db.execute("SELECT id,body FROM messages"))
             assert len(set(bodies.values())) == 2
             assert all(request["body"] not in text for text in bodies.values())
@@ -684,24 +694,23 @@ def check_encryption(previous, binary):
             assert call(duet, "get_thread", thread=other["thread"]) is None
             db.execute("UPDATE messages SET body=? WHERE id=?", (bodies[other["id"]], other["id"]))
 
-    original = secrets.token_hex(32)
-    env["MESSAGE_ENCRYPTION_KEY"] = original
+    original = env["MESSAGE_ENCRYPTION_KEY"]
     with running(binary):
         mode, wrapped = read_key()
         assert mode == "dedicated"
         assert call(dot, "get_thread", thread=root["thread"])["messages"][0]["body"] == request["body"]
 
-    for invalid in ("", "not-a-valid-wrapping-key", env["WEBHOOK_ENCRYPTION_KEY"], secrets.token_hex(32)):
-        env["MESSAGE_ENCRYPTION_KEY"] = invalid
-        expect_start_failure(binary)
+    webhook = env["WEBHOOK_ENCRYPTION_KEY"]
+    for invalid in ("", "not-a-valid-wrapping-key", webhook, webhook.upper(), secrets.token_hex(32)):
+        expect_start_failure(binary, MESSAGE_ENCRYPTION_KEY=invalid)
         assert read_key() == (mode, wrapped)
 
-    env["MESSAGE_ENCRYPTION_KEY"] = secrets.token_hex(32)
-    env["MESSAGE_ENCRYPTION_KEY_PREVIOUS"] = original
-    with running(binary):
-        assert read_key()[1] != wrapped
-    del env["MESSAGE_ENCRYPTION_KEY_PREVIOUS"]
-    with running(binary), sqlite3.connect(env["RELAY_DB"]) as db:
+    rotated = secrets.token_hex(32)
+    with running(binary, MESSAGE_ENCRYPTION_KEY=rotated, MESSAGE_ENCRYPTION_KEY_PREVIOUS=original):
+        new_key = read_key()
+        assert new_key != (mode, wrapped)
+    with running(binary, MESSAGE_ENCRYPTION_KEY=rotated), database() as db:
+        assert read_key() == new_key
         assert dict(db.execute("SELECT id,body FROM messages")) == bodies
         assert call(duet, "list_inbox")["messages"][0]["body"] == request["body"]
 
@@ -709,10 +718,13 @@ def check_encryption(previous, binary):
 def control(user, action, *, password=None, status=303):
     page, cookie = http("/security", cookie=sessions[user])
     sessions[user] = cookie or sessions[user]
-    peer_password = env["DUET_PASSWORD" if user == "dot" else "DOT_PASSWORD"]
+    peer = {"dot": "duet", "duet": "dot"}[user]
+    assert f"Confirm with the {peer} mailbox password" in page
+    if password is None:
+        password = env[peer.upper() + "_PASSWORD"]
     http(
         "/security",
-        dict(_csrf=csrf(page), password=password or peer_password, action=action),
+        dict(_csrf=csrf(page), password=password, action=action),
         cookie=sessions[user], form=True, status=(status,),
     )
 
@@ -735,7 +747,7 @@ def check_controls(fixture):
         assert call(dot, "list_agents")["self"] == "dot"
         queued = call(dot, "send_message", **send)
         assert queued
-        with sqlite3.connect(env["RELAY_DB"]) as db:
+        with database() as db:
             wait_for_deferred_job(db)
         # A previously started verification must not activate a subscription after pause.
         with ThreadPoolExecutor(1) as pool:
@@ -747,7 +759,7 @@ def check_controls(fixture):
             assert "Active inbox subscriptions · 0" in console("dot")
         control("dot", "read-only")
 
-    with running(fixture), sqlite3.connect(env["RELAY_DB"]) as db:
+    with running(fixture), database() as db:
         http("/mcp", {}, token=duet, status=(403,))
         page = http("/security", cookie=sessions["dot"])[0]
         assert "Duet is suspended" in page and "verification-failed" in page
@@ -793,15 +805,10 @@ def check_controls(fixture):
 
 
 def wait_for_deferred_job(db):
-    for _ in range(60):
-        if db.execute(
-            "SELECT 1 FROM rook_jobs WHERE stage='notify' AND state='pending' "
-            "AND available>(unixepoch()+30)*1000"
-        ).fetchone():
-            break
-        time.sleep(0.1)
-    else:
-        raise AssertionError("expected a deferred webhook")
+    wait_for_rows(
+        db, "SELECT 1 FROM rook_jobs WHERE stage='notify' AND state='pending' "
+        "AND available>(unixepoch()+30)*1000",
+    )
     assert db.execute("SELECT count(*) FROM delivery_attempts").fetchone() == (0,)
 
 
