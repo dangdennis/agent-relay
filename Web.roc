@@ -33,6 +33,7 @@ import Vault
 import Views
 import Security
 import Journal
+import Audit
 import Events
 import jobs.Runner
 import jobs.Jobs
@@ -108,12 +109,23 @@ Web :: [].{
 		Layer.public(pages)
 			.concat(Layer.public(OAuth.routes(|ctx| ctx.agents)))
 
-			.concat(OAuth.require(|ctx| ctx.agents, |ctx, access| Ok({ scopes: access.scopes(), callback: ctx.callback, db: ctx.db, vault: ctx.vault, owner: access.owner(), grant: access.id() })).routes([agent_endpoint])),
+			.concat(audit_auth.then(OAuth.require(|ctx| ctx.agents, |ctx, access| Ok({ scopes: access.scopes(), callback: ctx.callback, db: ctx.db, vault: ctx.vault, owner: access.owner(), grant: access.id() }))).routes([agent_endpoint])),
 	)
 
 	web = App.bind(routes)
 		|> App.with_layer(Layer.when(Deployment.layer(|ctx| ctx.site, On("/health")).then(Csrf.middleware(|ctx| ctx.csrf)), |req| req.path() != Runner.path))
 }
+
+audit_auth : Layer(Web.Context, Web.Context)
+audit_auth = Layer.new(
+	|next!| |req, ctx| {
+		res = next!(req, ctx)
+		if res.status() == 401 {
+			_ = Audit.unauthorized!(ctx.db)
+		}
+		res
+	},
+)
 
 agent_endpoint : Route.Action(Mailbox.Access, Res, Route.Errors([]))
 agent_endpoint = Route.post("/mcp").handle(|i| Ok(Mailbox.serve!(i.context, i.request)))

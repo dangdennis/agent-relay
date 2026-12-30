@@ -1,4 +1,5 @@
 import Vault
+import Audit
 import Security
 import auth.Token
 import pf.Sqlite
@@ -42,9 +43,18 @@ Store :: [].{
 
 	history! : Sqlite.Db, Vault, Str => Try(List(History), [Storage])
 	history! = |db, vault, owner| {
-		rows : List(History)
-		rows = SQLite.query(history_sql).all!(SQLite.pool(db), { owner, cap: 50.I64 }) ? |_| Storage
-		decrypt!(vault, rows)
+		SQLite.transaction_with!(
+			db,
+			|_| Storage,
+			|tx| {
+				conn = SQLite.within(tx)
+				rows : List(History)
+				rows = SQLite.query(history_sql).all!(conn, { owner, cap: 50.I64 }) ? |_| Storage
+				clear = decrypt!(vault, rows)?
+				Audit.disclose!(conn, owner, "console", rows.map(|row| row.id))?
+				Ok(clear)
+			},
+		)
 	}
 
 	history_sql =
@@ -55,19 +65,31 @@ Store :: [].{
 		\\        '') AS delivery
 		\\FROM messages m WHERE m.sender=:owner OR m.recipient=:owner ORDER BY m.rowid DESC LIMIT :cap
 
-	inbox! : Sqlite.Db, Vault, Str => Try(List(Message), [Storage])
-	inbox! = |db, vault, owner| {
-		rows : List(Message)
-		rows = SQLite.query(inbox_sql).all!(SQLite.pool(db), { owner, cap: 10.I64 }) ? |_| Storage
-		decrypt!(vault, rows)
-	}
+	read! : Sqlite.Db, Vault, Security.Grant, [Inbox, Thread(Str)] => Try(List(Message), Error)
+	read! = |db, vault, actor, what| SQLite.transaction_with!(
+		db,
+		|_| Storage,
+		|tx| {
+			owner = actor.owner
+			conn = SQLite.within(tx)
+			active : I64
+			active = SQLite.query("SELECT count(*) FROM relay_grants WHERE id=:grant AND owner=:owner AND expires>unixepoch() AND suspended=0").one!(conn, actor) ? |_| Storage
+			if active != 1 {
+				return Err(Refused("Mailbox access disabled."))
+			}
+			output : (Str, List(Message))
+			output = match what {
+				Inbox => ("list_inbox", SQLite.query(inbox_sql).all!(conn, { owner, cap: 10.I64 }) ? |_| Storage)
+				Thread(thread) => ("get_thread", SQLite.query(thread_sql).all!(conn, { owner, thread }) ? |_| Storage)
+			}
+			(operation, rows) = output
+			clear = decrypt!(vault, rows)?
 
-	thread! : Sqlite.Db, Vault, Str, Str => Try(List(Message), [Storage])
-	thread! = |db, vault, owner, thread| {
-		rows : List(Message)
-		rows = SQLite.query(thread_sql).all!(SQLite.pool(db), { owner, thread }) ? |_| Storage
-		decrypt!(vault, rows)
-	}
+			Audit.decision!(conn, owner, operation, Granted)?
+			Audit.disclose!(conn, owner, operation, rows.map(|row| row.id))?
+			Ok(clear)
+		},
+	)
 
 	Error : [Storage, Refused(Str)]
 	Mutation : [Send(Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
@@ -100,16 +122,19 @@ Store :: [].{
 				}
 				saved : [Some({ fingerprint : Str, result : Str }), None]
 				saved = SQLite.query("SELECT fingerprint,result FROM receipts WHERE actor=:owner AND op=:op AND key=:key").optional!(conn, { owner, op, key }) ? |_| Storage
-				result = match saved {
-					Some(row) if row.fingerprint == fingerprint => row.result
+				(result, replay) = match saved {
+					Some(row) if row.fingerprint == fingerprint => (row.result, True)
 					Some(_) => return Err(Refused("Key already used with different input."))
 					None => {
 						created = apply!(tx, vault, owner, dest, fresh.to_str(), mutation)?
 						SQLite.query("INSERT INTO receipts(actor,op,key,fingerprint,result) VALUES(:owner,:op,:key,:fingerprint,:result)").execute!(conn, { owner, op, key, fingerprint, result: created }) ? |_| Storage
-						created
+						(created, False)
 					}
 				}
-				JsonValue.parse(result).map_err(|_| Storage)
+				value = JsonValue.parse(result) ? |_| Storage
+				message = (value.get("id") ?? Null).as_str() ? |_| Storage
+				Audit.mutation!(conn, owner, op, message, replay)?
+				Ok(value)
 			},
 		)
 	}

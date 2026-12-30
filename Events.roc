@@ -8,6 +8,7 @@ import rook.JsonValue
 import rook.Res
 import sql.SQLite
 import Security
+import Audit
 import rook.Duration
 
 Events :: [].{
@@ -18,9 +19,21 @@ Events :: [].{
 		"CREATE TABLE delivery_attempts(event TEXT NOT NULL, sid TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch())) STRICT",
 	]
 
-	handle! : Sqlite.Db, Str, Webhook, Mcp.EventRequest => Res
-	handle! = |db, grant, callback, call| {
-		match subscription!(db, grant, callback, call) {
+	handle! : Sqlite.Db, Str, Str, Webhook, Mcp.EventRequest => Res
+	handle! = |db, owner, grant, callback, call| {
+		operation = match call.method() {
+			ListEvents => "events/list"
+			Subscribe => "events/subscribe"
+			Unsubscribe => "events/unsubscribe"
+		}
+		answer = subscription!(db, grant, callback, call)
+		decision = match answer {
+			Ok(_) => Granted
+			Err(Storage) => Failed
+			Err(_) => Denied
+		}
+		_ = Audit.decision!(SQLite.pool(db), owner, operation, decision)
+		match answer {
 			Ok(value) => call.respond(value)
 			Err(Invalid) => call.reject({ code: -32602, message: "Invalid event parameters", reason: "invalid_params" })
 			Err(Paused) => call.reject({ code: -32015, message: "Subscriptions paused by owner", reason: "paused" })
@@ -39,7 +52,10 @@ Events :: [].{
 		subscriptions = active!(SQLite.within(tx), owner) ? |_| Storage
 		for row in subscriptions {
 			id = Jobs.Id.parse("evt_${message}_${row.sid}") ? |_| Storage
-			_ = Jobs.enqueue!(tx, { id, stage: "notify", input: Json.to_str({ message, sid: row.sid }) }, Jobs.now!()) ? |_| Storage
+			added = Jobs.enqueue!(tx, { id, stage: "notify", input: Json.to_str({ message, sid: row.sid }) }, Jobs.now!()) ? |_| Storage
+			if added == Added {
+				lifecycle!(tx, message, id.to_str(), "delivery.queued") ? |_| Storage
+			}
 		}
 		Ok({})
 	}
@@ -51,15 +67,14 @@ Events :: [].{
 			Err(_) => return { next: Fail("invalid notification"), writes: [] }
 		}
 		event = job.id.to_str()
-		found : Try([Some({ sealed : Str, stamp : Str, deferred : I64 }), None], Sqlite.QueryError)
-		found = SQLite.query(delivery_sql).optional!(SQLite.pool(db), { sid, message })
-		target = match found {
+		# Commit a durable attempt ID before touching the network. An attempt
+		# without a fenced result has unknown outcome after a worker crash.
+		start = SQLite.transaction!(db, |tx| prepare_delivery!(tx, sid, message, job))
+		target = match start {
 			Err(_) => return { next: Retry("storage"), writes: [] }
-			Ok(None) => return { next: Complete, writes: [] }
-			Ok(Some(row)) => row
-		}
-		if target.deferred != 0 {
-			return { next: SleepFor("notify", Duration.minutes(1)), writes: [] }
+			Ok(Skip) => return { next: Complete, writes: [Exec(|tx| lifecycle!(tx, message, event, "delivery.skipped"))] }
+			Ok(Defer) => return { next: SleepFor("notify", Duration.minutes(1)), writes: [Exec(|tx| lifecycle!(tx, message, event, "delivery.deferred"))] }
+			Ok(Ready(row)) => row
 		}
 		sealed = target.sealed
 		payload : JsonValue
@@ -76,7 +91,14 @@ Events :: [].{
 		}
 		{ status, next } = outcome(delivery)
 		writes : List(Jobs.Write)
-		writes = [Exec(|tx| tx.execute!({ query: "INSERT INTO delivery_attempts(event,sid,status) VALUES(:event,:sid,:status)", params: { event, sid, status } }))]
+		writes = [
+			Exec(
+				|tx| {
+					tx.execute!({ query: "INSERT INTO delivery_attempts(event,sid,status) VALUES(:event,:sid,:status)", params: { event, sid, status } })?
+					tx.execute!({ query: finish_sql, params: { event, status, attempt: target.attempt } })
+				},
+			),
+		]
 		if delivery == Ok(Gone) {
 			# A renewal reuses the ID but always seals a new callback. A delayed
 			# response must only retire the version that received this event.
@@ -86,6 +108,48 @@ Events :: [].{
 		{ next, writes }
 	}
 }
+
+lifecycle! : Sqlite.Transaction, Str, Str, Str => Try({}, Sqlite.QueryError)
+lifecycle! = |tx, message, event, kind| tx.execute!({ query: lifecycle_sql, params: { message, event, kind } })
+
+lifecycle_sql =
+	\\INSERT INTO relay_events(trace_id,message_id,notification_id,actor_kind,recipient,event_type,outcome)
+	\\SELECT trace_id,message_id,:event,'system',recipient,:kind,substr(:kind,10) FROM message_context WHERE message_id=:message
+
+prepare_delivery! : Sqlite.Transaction, Str, Str, Jobs.Job => Try([Skip, Defer, Ready({ sealed : Str, stamp : Str, attempt : Str })], Sqlite.QueryError)
+prepare_delivery! = |tx, sid, message, job| {
+	conn = SQLite.within(tx)
+	found : [Some({ sealed : Str, stamp : Str, deferred : I64 }), None]
+	found = SQLite.query(delivery_sql).optional!(conn, { sid, message })?
+	match found {
+		None => Ok(Skip)
+		Some(row) if row.deferred != 0 => Ok(Defer)
+		Some(row) => {
+			kind = if job.attempt > 1 {
+				"delivery.retried"
+			} else {
+				"delivery.started"
+			}
+			attempt : Str
+			attempt = SQLite.query(start_sql).one!(conn, { message, event: job.id.to_str(), kind })?
+			Ok(Ready({ sealed: row.sealed, stamp: row.stamp, attempt }))
+		}
+	}
+}
+
+start_sql =
+	\\INSERT INTO relay_events(trace_id,message_id,notification_id,actor_kind,recipient,event_type,outcome)
+	\\SELECT trace_id,message_id,:event,'system',recipient,:kind,'started'
+	\\FROM message_context WHERE message_id=:message RETURNING event_id
+
+# Jobs.commit! updates state before running Exec. Use the actual transition,
+# including retry exhaustion, rather than copying Rook's backoff policy.
+finish_sql =
+	\\INSERT INTO relay_events(trace_id,message_id,notification_id,parent_event_id,actor_kind,recipient,event_type,outcome,reason)
+	\\SELECT e.trace_id,e.message_id,:event,e.event_id,'system',e.recipient,
+	\\  CASE j.state WHEN 'complete' THEN 'delivery.accepted' WHEN 'pending' THEN 'delivery.retry_scheduled' ELSE 'delivery.failed' END,
+	\\  CASE j.state WHEN 'complete' THEN 'accepted' WHEN 'pending' THEN 'retry' ELSE 'failed' END,:status
+	\\FROM relay_events e JOIN rook_jobs j ON j.id=:event WHERE e.event_id=:attempt
 
 notification : Str -> Try({ sid : Str, message : Str }, [Invalid])
 notification = |input| {

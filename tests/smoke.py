@@ -553,6 +553,7 @@ class Receiver(BaseHTTPRequestHandler):
         assert set(obj) == {"name", "eventId", "timestamp", "data"}
         assert set(obj["data"]) == {"message_id"}
         assert event == obj["eventId"] == f'evt_{obj["data"]["message_id"]}_{sid}'
+        self.wait_if_paused("delivery")
         if self.path == "/gone":
             assert signed == new
             self.wait_if_paused("gone")
@@ -885,9 +886,160 @@ def wait_for_deferred_job(db):
     assert db.execute("SELECT count(*) FROM delivery_attempts").fetchone() == (0,)
 
 
+def check_traces(fixture):
+    """Cross the HTTP and job boundaries and reconstruct a conversation from metadata alone."""
+    with running(fixture, crash=True):
+        _, creds, dot, duet = check_access()
+        sub, sid = subscribe(duet)
+        send = dict(recipient="duet", key="secret-key-marker", body="secret-body-marker")
+        with database() as db:
+            # The last audit insert follows message, job and receipt. All must roll back.
+            db.execute(
+                "CREATE TRIGGER inject_failure BEFORE INSERT ON relay_events "
+                "WHEN NEW.operation='send_message' AND NEW.event_type='permission.granted' "
+                "BEGIN SELECT RAISE(ABORT,'test failure'); END"
+            )
+        assert call(dot, "send_message", **send) is None
+        with database() as db:
+            for table in ("messages", "receipts", "relay_threads"):
+                assert not db.execute(f"SELECT 1 FROM {table}").fetchall()
+            assert not db.execute("SELECT 1 FROM rook_jobs WHERE stage='notify'").fetchall()
+            assert not db.execute("SELECT 1 FROM relay_events WHERE message_id IS NOT NULL").fetchall()
+            db.execute("DROP TRIGGER inject_failure")
+        with pause_callback("delivery") as started:
+            root = call(dot, "send_message", **send)
+            assert root and started.wait(6)
+            with database() as db:
+                assert db.execute(
+                    "SELECT event_type FROM relay_events WHERE notification_id IS NOT NULL ORDER BY seq"
+                ).fetchall() == [("delivery.queued",), ("delivery.started",)]
+            # A subscription with a slow callback must not hold the writer lock.
+            assert call(dot, "send_message", **send) == root
+        wait_for_attempts(sid, ["204"])
+        with database() as db:
+            trace = db.execute("SELECT trace_id FROM relay_threads").fetchone()[0]
+            assert re.fullmatch("[0-9a-f]{32}", trace)
+            db.execute(
+                "CREATE TRIGGER inject_read_failure BEFORE INSERT ON relay_events "
+                "WHEN NEW.event_type='message.received' BEGIN SELECT RAISE(ABORT,'test failure'); END"
+            )
+        assert call(duet, "list_inbox") is None
+        with database() as db:
+            db.execute("DROP TRIGGER inject_read_failure")
+        assert call(duet, "list_inbox")["messages"][0]["body"] == send["body"]
+        claim = call(duet, "claim_message", id=root["id"], key="take")
+
+    with running(fixture):
+        assert call(duet, "claim_message", id=root["id"], key="take") == claim
+        answer = dict(**claim, key="answer", body="secret-reply-marker")
+        child = call(duet, "reply_message", **answer)
+        assert child and call(duet, "reply_message", **answer) == child
+        lease = call(dot, "claim_message", id=child["id"], key="take")
+        ack = call(dot, "acknowledge_message", **lease, key="stop")
+        assert ack and call(dot, "acknowledge_message", **lease, key="stop") == ack
+        other = call(duet, "send_message", recipient="dot", key="other", body="Separate")
+        assert call(dot, "claim_message", id="secret-id-marker", key="denied") is None
+        with database() as db:
+            assert db.execute(
+                "SELECT trace_id FROM message_context WHERE message_id=?", (other["id"],)
+            ).fetchone()[0] != trace
+            db.row_factory = sqlite3.Row
+            rows = db.execute("SELECT * FROM relay_events ORDER BY seq").fetchall()
+            chain = [r for r in rows if r["trace_id"] == trace]
+            by_id = {r["event_id"]: r for r in chain}
+            assert len(chain) == len(by_id)
+            assert all(r["classification"] == "confidential" for r in chain)
+            kinds = [r["event_type"] for r in chain]
+            assert kinds.count("operation.replayed") == 4
+            assert [k for k in kinds if k.startswith("message.")] == [
+                "message.sent", "message.received", "message.claimed", "message.completed",
+                "message.sent", "message.claimed", "message.completed", "message.acknowledged",
+            ]
+            sent, reply = [r for r in chain if r["event_type"] == "message.sent"]
+            assert sent["actor"] == reply["recipient"] == "dot"
+            assert sent["recipient"] == reply["actor"] == "duet"
+            assert reply["parent_message_id"] == root["id"] == sent["message_id"]
+            assert reply["message_id"] == child["id"]
+            completion = by_id[reply["parent_event_id"]]
+            assert completion["event_type"] == "message.completed"
+            assert by_id[completion["parent_event_id"]]["event_type"] == "message.claimed"
+            delivery = [r for r in chain if r["notification_id"]]
+            assert [r["event_type"] for r in delivery] == [
+                "delivery.queued", "delivery.started", "delivery.accepted",
+            ]
+            assert delivery[2]["parent_event_id"] == delivery[1]["event_id"]
+            assert delivery[2]["reason"] == "204"
+            assert {r["event_type"] for r in rows} >= {
+                "client.registered", "grant-created", "authentication.denied", "agent.authenticated",
+                "permission.granted", "permission.denied", "operation.failed", "subscription.verified",
+            }
+            audit = json.dumps([dict(r) for r in rows])
+            for marker in (send["body"], send["key"], answer["body"], "secret-id-marker",
+                           dot, duet, creds["refresh_token"], claim["lease"], lease["lease"],
+                           sub["delivery"]["secret"], sub["delivery"]["url"]):
+                assert marker not in audit
+
+
+def check_rollback(previous, binary, fallback, work):
+    """Exercise a real older executable only when explicitly provided."""
+    send = dict(recipient="duet", key="upgrade", body="Before migration")
+    with running(previous, crash=True):
+        dot = authorize("dot")[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        root = call(dot, "send_message", **send)
+        with database() as db:
+            version = db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0]
+            if version != 9:
+                return
+            before = db.execute("SELECT * FROM receipts").fetchall()
+            # Save a consistent backup even when WAL frames have not checkpointed.
+            with closing(sqlite3.connect(work / "snapshot.sqlite3")) as copy:
+                db.backup(copy)
+
+    # Fail partway through migration 10. No new tables or history may leak out.
+    with database() as db:
+        db.execute("CREATE TABLE relay_threads(test INTEGER)")
+    expect_start_failure(binary)
+    with database() as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='relay_events'").fetchall()
+        assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (9,)
+        db.execute("DROP TABLE relay_threads")
+    with running(binary), database() as db:
+        assert db.execute("SELECT * FROM receipts").fetchall() == before
+        assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (10,)
+        trace, source = db.execute(
+            "SELECT trace_id,source FROM relay_events WHERE message_id=?", (root["id"],)
+        ).fetchone()
+        assert source == "history"
+        assert call(dot, "send_message", **send) == root
+        claim = call(duet, "claim_message", id=root["id"], key="claim")
+        reply = call(duet, "reply_message", **claim, body="After migration", key="reply")
+    expect_start_failure(previous)
+    with running(fallback), database() as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT trace_id FROM relay_threads").fetchall() == [(trace,)]
+        assert call(dot, "list_inbox")["messages"][0]["id"] == reply["id"]
+        assert call(dot, "send_message", **send) == root
+        claim = call(dot, "claim_message", id=reply["id"], key="fallback")
+    with running(binary), database() as db:
+        assert call(dot, "acknowledge_message", **claim, key="after")["processed"]
+        assert db.execute(
+            "SELECT DISTINCT trace_id FROM relay_events WHERE message_id IS NOT NULL"
+        ).fetchall() == [(trace,)]
+        assert db.execute("SELECT count(*) FROM relay_events WHERE event_type='message.sent'").fetchone() == (2,)
+    # A pre-upgrade snapshot is the only safe way back to v9. Keep both files.
+    with running(previous, RELAY_DB=str(work / "snapshot.sqlite3")):
+        assert call(dot, "send_message", **send) == root
+        assert call(duet, "list_inbox")["messages"][0]["body"] == send["body"]
+
+
 def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
     previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
+    env["RELAY_DB"] = str(fixture.parent / "traces.sqlite3")
+    check_traces(fixture)
+    env["RELAY_DB"] = str(fixture.parent / "rollback.sqlite3")
+    check_rollback(previous, binary, os.environ.get("RELAY_FALLBACK_BIN", binary), fixture.parent)
     env["RELAY_DB"] = str(fixture.parent / "contract.sqlite3")
     check_mailbox_contract(binary)
     env["RELAY_DB"] = str(fixture.parent / "encryption.sqlite3")
