@@ -35,6 +35,7 @@ import Activity
 import Dashboard
 import Security
 import Journal
+import RegistrySchema
 import Audit
 import Events
 import jobs.Runner
@@ -73,8 +74,15 @@ Web :: [].{
 				{ version: 8, statements: Vault.schema },
 				{ version: 9, statements: Security.schema },
 				{ version: 10, statements: Journal.schema },
+				{ version: 11, statements: RegistrySchema.schema },
 			],
 		) ? |_| Fail("cannot migrate ${file}")
+		# The two-mailbox fallback cannot safely serve a wider directory.
+		extra : I64
+		extra = SQLite.query("SELECT count(*) FROM agents WHERE id NOT IN ('dot','duet')").one!(SQLite.pool(db), {}) ? |_| Fail("cannot read registry")
+		if extra > 0 {
+			return Err(Fail("registry in use, start a registry-aware release"))
+		}
 		SQLite.query(Store.redact_sql).execute!(SQLite.pool(db), {}) ? |_| Fail("cannot apply message retention")
 		vault = Vault.open!(db, vault_keys) ? |_| Fail("cannot open message vault")
 		site = if local {
