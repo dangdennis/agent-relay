@@ -706,6 +706,105 @@ def check_encryption(previous, binary):
         assert call(duet, "list_inbox")["messages"][0]["body"] == request["body"]
 
 
+def control(user, action, *, password=None, status=303):
+    page, cookie = http("/security", cookie=sessions[user])
+    sessions[user] = cookie or sessions[user]
+    peer_password = env["DUET_PASSWORD" if user == "dot" else "DOT_PASSWORD"]
+    http(
+        "/security",
+        dict(_csrf=csrf(page), password=password or peer_password, action=action),
+        cookie=sessions[user], form=True, status=(status,),
+    )
+
+
+def check_controls(fixture):
+    send = dict(recipient="duet", key="queued", body="Private fixture")
+    with running(fixture, crash=True):
+        cid, creds = authorize("dot")
+        dot = creds["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        sub, sid = subscribe(duet)
+        http("/security", token=dot, status=(303,))
+        http("/security", dict(action="revoke-all"), form=True, cookie=sessions["dot"], status=(403,))
+        control("dot", "revoke-all", password=env["DOT_PASSWORD"], status=403)
+        assert "failed password verification" in console("dot")
+        control("dot", "unknown", status=400)
+        control("dot", "suspend-duet")
+        assert "Relay restrictions are active" in console("duet")
+        http("/mcp", {}, token=duet, status=(403,))
+        assert call(dot, "list_agents")["self"] == "dot"
+        queued = call(dot, "send_message", **send)
+        assert queued
+        with sqlite3.connect(env["RELAY_DB"]) as db:
+            wait_for_deferred_job(db)
+        # A previously started verification must not activate a subscription after pause.
+        with ThreadPoolExecutor(1) as pool:
+            with pause_callback("verification") as started:
+                pending = pool.submit(rpc, dot, "events/subscribe", sub)
+                assert started.wait(timeout=6)
+                control("duet", "pause-webhooks")
+            assert "error" in pending.result()
+            assert "Active inbox subscriptions · 0" in console("dot")
+        control("dot", "read-only")
+
+    with running(fixture), sqlite3.connect(env["RELAY_DB"]) as db:
+        http("/mcp", {}, token=duet, status=(403,))
+        page = http("/security", cookie=sessions["dot"])[0]
+        assert "Duet is suspended" in page and "verification-failed" in page
+        assert "Private fixture" not in page
+        control("dot", "resume-duet")
+        assert call(duet, "list_inbox")["messages"][0]["id"] == queued["id"]
+        assert call(duet, "claim_message", id=queued["id"], key="claim") is None
+        assert call(dot, "send_message", **dict(send, key="blocked")) is None
+        control("dot", "read-write")
+        assert "error" in rpc(dot, "events/subscribe", sub)
+        # Make the deferred notification due and wake the worker while still paused.
+        db.execute("UPDATE rook_jobs SET available=0 WHERE stage='notify'")
+        db.commit()
+        assert call(dot, "send_message", **send) == queued
+        wait_for_deferred_job(db)
+        control("duet", "resume-webhooks")
+        db.execute("UPDATE rook_jobs SET available=0 WHERE stage='notify'")
+        db.commit()
+        assert call(dot, "send_message", **send) == queued
+        wait_for_attempts(sid, ["204"])
+        assert "Relay restrictions are active" not in console("duet")
+        db.executemany(
+            "INSERT INTO delivery_attempts(event,sid,status) VALUES(?,?,'timeout')",
+            [(f"timeout-{i}", sid) for i in range(3)],
+        )
+        db.commit()
+        assert "three webhook attempts failed" in console("dot")
+        control("duet", "suspend-dot")
+        http("/mcp", {}, token=dot, status=(403,))
+        control("duet", "revoke-all")
+        for name, token in [("dot", dot), ("duet", duet)]:
+            http("/mcp", {}, token=token, status=(401,))
+            http("/", cookie=sessions[name], status=(303,))
+        http(
+            "/oauth/token", dict(client_id=cid, grant_type="refresh_token",
+                                 refresh_token=creds["refresh_token"]), form=True, status=(400,),
+        )
+        for table in ("rook_sessions", "rook_oauth_codes", "rook_oauth_connections",
+                      "rook_oauth_replaced", "subscriptions"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM receipts").fetchone() == (1,)
+        assert db.execute("SELECT actor,action FROM security_events ORDER BY id DESC LIMIT 1").fetchone() == ("duet", "revoke-all")
+
+
+def wait_for_deferred_job(db):
+    for _ in range(60):
+        if db.execute(
+            "SELECT 1 FROM rook_jobs WHERE stage='notify' AND state='pending' "
+            "AND available>(unixepoch()+30)*1000"
+        ).fetchone():
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("expected a deferred webhook")
+    assert db.execute("SELECT count(*) FROM delivery_attempts").fetchone() == (0,)
+
+
 def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
     previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
@@ -713,6 +812,8 @@ def run(fixture):
     check_encryption(previous, binary)
     env["RELAY_DB"] = str(fixture.parent / "retention.sqlite3")
     check_retention(previous, binary)
+    env["RELAY_DB"] = str(fixture.parent / "controls.sqlite3")
+    check_controls(fixture)
     env["RELAY_DB"] = str(fixture.parent / "relay.sqlite3")
     before = dict(recipient="duet", key="upgrade", body="Before restart")
     with running(previous, crash=True):
@@ -743,7 +844,7 @@ def run(fixture):
         check_logout()
         check_revocation(cid, creds, sub)
     print(
-        "PASS encryption, retention, OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
+        "PASS owner controls, encryption, retention, OAuth, scopes, signed events, rotation, restart, replay, leases, replies, review, budgets and revocation"
     )
 
 

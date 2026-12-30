@@ -31,6 +31,7 @@ import Mailbox
 import Store
 import Vault
 import Views
+import Security
 import Events
 import jobs.Runner
 import jobs.Jobs
@@ -43,7 +44,8 @@ Web :: [].{
 		vault : Vault,
 		site : Deployment,
 		csrf : Csrf.Config,
-		accounts : List(Auth),
+		accounts : List({ name : Str, account : SignIn.Account, auth : Auth }),
+		rules : SignIn.Rules,
 		agents : OAuth,
 		runner : Runner,
 		callback : Webhook,
@@ -65,6 +67,7 @@ Web :: [].{
 				{ version: 6, statements: Events.schema },
 				{ version: 7, statements: Store.retention_schema },
 				{ version: 8, statements: Vault.schema },
+				{ version: 9, statements: Security.schema },
 			],
 		) ? |_| Fail("cannot migrate ${file}")
 		SQLite.query(Store.redact_sql).execute!(SQLite.pool(db), {}) ? |_| Fail("cannot apply message retention")
@@ -81,7 +84,7 @@ Web :: [].{
 			stored = PasswordHash.hash!(password) ? |_| Fail("cannot hash the password of ${name}")
 			account = SignIn.Account.new({ username: name, password: stored })
 			account_auth = Auth.local({ storage: SqliteAuth.storage(db), owner: name, account, session: site.session(), rules }) ? |_| Fail("an account has no name")
-			$accounts = $accounts.append(account_auth)
+			$accounts = $accounts.append({ name, account, auth: account_auth })
 		}
 		agents = OAuth.new({
 			origin,
@@ -96,7 +99,7 @@ Web :: [].{
 		csrf = { ..Csrf.config(site.session()), exempt: OAuth.csrf_exempt.append("/mcp") }
 		schedules = [{ name: "retention", stage: "retention", every: Duration.minutes(15), input: "" }]
 		runner = Runner.start!({ ..Runner.defaults, every: Duration.seconds(15), schedules }) ? |_| Fail("job runner start failed")
-		Ok({ db, vault, site, csrf, accounts: $accounts, agents, runner, callback })
+		Ok({ db, vault, site, csrf, accounts: $accounts, rules, agents, runner, callback })
 	}
 
 	routes = Route.registry(
@@ -116,7 +119,7 @@ agent_endpoint = Route.post("/mcp").handle(|i| Ok(Mailbox.serve!(i.context, i.re
 login! : Web.Context, Req => Try(Logins.Login, [NotLoggedIn, Unavailable])
 login! = |ctx, req| {
 	for account in ctx.accounts {
-		match account.verify!(req) {
+		match account.auth.verify!(req) {
 			Ok(login) => return Ok(login)
 			Err(Unavailable) => return Err(Unavailable)
 			Err(NotLoggedIn) => {}
@@ -131,8 +134,8 @@ pages = [
 	Route.post("/logout").handle(
 		|i| {
 			for account in i.context.accounts {
-				if account.verify!(i.request).is_ok() {
-					return Ok(account.sign_out!(i.request, Res.redirect("/login"))?)
+				if account.auth.verify!(i.request).is_ok() {
+					return Ok(account.auth.sign_out!(i.request, Res.redirect("/login"))?)
 				}
 			}
 			Ok(Res.redirect("/login"))
@@ -153,6 +156,8 @@ pages = [
 		},
 	),
 	Route.get("/").handle(|i| with_login!(i.request, i.context, |login| home!(i.request, i.context, login))),
+	Route.get("/security").handle(|i| with_login!(i.request, i.context, |login| security_page!(i.request, i.context, login))),
+	Route.post("/security").handle(|i| with_login!(i.request, i.context, |login| control!(i.request, i.context, login))),
 	Route.get("/login").handle(|i| login_page(i.request, i.context, { status: 200, problem: "" })),
 	Route.post("/login").body(Body.form(SignIn.form)).handle(|i| sign_in!(i.request, i.context, i.body.read()?)),
 	Route.get("/oauth/authorize").handle(|i| with_login!(i.request, i.context, |login| consent_page!(i.request, i.context, login, ""))),
@@ -203,7 +208,7 @@ sign_in! : Req, Web.Context, SignIn.Submitted => Answer
 sign_in! = |req, ctx, submitted| {
 	next = LocalUrl.parse(req.query("next") ?? "/") ?? "/"
 	for account in ctx.accounts {
-		match account.sign_in!(req, submitted, Res.redirect(next))? {
+		match account.auth.sign_in!(req, submitted, Res.redirect(next))? {
 			SignedIn(res) => return Ok(res)
 			Mismatch => {}
 			Blocked(wait) => return Ok(Res.too_many_requests(wait))
@@ -216,12 +221,13 @@ home! : Req, Web.Context, Logins.Login => Answer
 home! = |req, ctx, login| {
 	rows = Store.history!(ctx.db, ctx.vault, login.owner()) ? |_| Unavailable
 	subscriptions = Events.active!(SQLite.pool(ctx.db), login.owner()) ? |_| Unavailable
+	alerts = Security.alerts!(SQLite.pool(ctx.db)) ? |_| Unavailable
 	connections = OAuth.connections!(ctx.agents, login, req.time() ? |_| Unavailable)?
 	page(
 		req,
 		ctx,
 		{ title: "${login.owner()} mailbox", status: 200 },
-		|csrf| Views.home(csrf, rows, connections, subscriptions),
+		|csrf| Views.home(csrf, rows, connections, subscriptions, alerts),
 	)
 }
 
@@ -245,11 +251,47 @@ answer! = |req, ctx, login| match OAuth.consent!(ctx.agents, req) {
 		if !fields.contains(("answer", "approve")) {
 			return Ok(OAuth.deny(ctx.agents, consent))
 		}
+		policy = Security.policy!(SQLite.pool(ctx.db)) ? |_| Unavailable
+		if Security.suspended(policy, login.owner()) {
+			return Ok(Res.forbidden())
+		}
 		chosen = fields.keep_if(|(name, _)| name == "scope").keep_oks(|(_, value)| Scope.parse(value))
 		match OAuth.approve!(ctx.agents, consent, login, chosen, req) {
 			Ok(res) => Ok(res)
 			Err(NoScopes) => consent_page!(req, ctx, login, "Choose at least one permission, or cancel.")
 			Err(Unavailable) => Err(Unavailable)
 		}
+	}
+}
+
+# Keep recovery independent from message decryption, connector grants and MCP.
+security_page! : Req, Web.Context, Logins.Login => Answer
+security_page! = |req, ctx, login| {
+	conn = SQLite.pool(ctx.db)
+	policy = Security.policy!(conn) ? |_| Unavailable
+	events = Security.recent!(conn) ? |_| Unavailable
+	page(req, ctx, { title: "Relay security", status: 200 }, |csrf| Views.security(csrf, login.owner(), policy, events))
+}
+
+control! : Req, Web.Context, Logins.Login => Answer
+control! = |req, ctx, login| {
+	actor = login.owner()
+	other = ctx.accounts.find_first(|check| check.name != actor) ? |_| Unavailable
+	form = req.form()?
+	submitted = { username: other.name, password: Password.new(form.get("password") ?? "") }
+	match SignIn.check!(SqliteAuth.throttle(ctx.db), ctx.rules, other.account, req, submitted)? {
+		Match(_) => {}
+		Mismatch => {
+			Security.denied!(ctx.db, actor) ? |_| Unavailable
+			return Ok(Res.forbidden())
+		}
+		Blocked(wait) => return Ok(Res.too_many_requests(wait))
+	}
+	action = form.get("action") ?? ""
+	match Security.change!(ctx.db, actor, action) {
+		Ok(_) if action == "revoke-all" => Ok(Res.redirect("/login").no_store())
+		Ok(_) => Ok(Res.redirect("/security").no_store())
+		Err(Invalid) => Ok(Res.bad_request("Choose a security action."))
+		Err(Storage) => Err(Unavailable)
 	}
 }
