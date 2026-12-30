@@ -22,7 +22,9 @@ Only communications through this service are observable. There is no inference a
 | `operation.replayed` | Stored result returned without a new state transition |
 | `message.redacted` | Expired body cleared. The envelope remains |
 
-The pinned Rook server supports buffered route responses. The dashboard uses Rook's finite SSE frames. EventSource reconnects every five seconds and sends Last-Event-ID. Each request checks the browser login and elevation again. The server returns a sequence only, with a heartbeat for an unchanged cursor. The browser reloads the filtered results when the cursor changes. Opening event details or focusing a result pauses replacement until the next update after you leave it. Older pages stay fixed. Hidden tabs disconnect. A browser without EventSource refreshes periodically. No stream contains message text.
+The pinned Rook server supports buffered route responses. The dashboard uses Rook's finite SSE frames. EventSource reconnects every five seconds and sends Last-Event-ID. Each request checks the browser login and elevation again. The server returns a sequence only, with a heartbeat for an unchanged cursor. When the cursor changes, HTMX requests just the results for the applied filters. Edits in the search field stay intact until you choose **Apply**. Opening event details or focusing a result pauses replacement until the next update after you leave it. Older pages stay fixed. Hidden tabs disconnect. Browsers without EventSource and connections that close permanently fall back to polling every 15 seconds. No stream contains message text.
+
+Activity, Failures and Agents use a local copy of HTMX. The relay checks owner access for every page and fragment. Back and Forward recheck the page on the server. HTMX history snapshots are disabled to keep inspected messages and installation codes out of browser storage. With JavaScript off, links and forms still work. Reload the page for updates.
 
 ## Storage and privacy
 

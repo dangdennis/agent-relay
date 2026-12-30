@@ -1,5 +1,6 @@
 import rook.Attr
 import rook.Html
+import rook.Htmx
 import Registry
 import Views
 
@@ -107,7 +108,7 @@ h = |text| Html.h2([], [t(text)])
 
 small = |text| Html.small([], [t(text)])
 
-back = |url, label| Html.a([Attr.href(url)], [t("‹  ${label}")])
+back = |url, label| Html.a([Attr.href(url), Htmx.boost(url.starts_with("/manage"))], [t("‹  ${label}")])
 
 button = |action, label| Html.button([Attr.name("action"), Attr.value(action)], [t(label)])
 

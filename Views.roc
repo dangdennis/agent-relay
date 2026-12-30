@@ -1,7 +1,10 @@
 # Adapted from Rook v0.3.0 examples/agents/Web.roc, UPL-1.0.
 import auth.OAuth
-import rook.Html
 import rook.Attr
+import rook.Html
+import rook.Htmx
+import rook.Req
+import rook.Res
 import Store
 import Events
 import Security
@@ -13,19 +16,42 @@ Views :: [].{
 	document : Str, Str, Str, List(Html) -> Html.Document
 	document = |path, owner, title, content| {
 		auth = path == "/login" or path == "/oauth/authorize"
-		area = match path {
-			"/manage/message" => "/manage"
-			_ => path
-		}
 		width = if (auth) "auth" else if (path == "/manage") "unlock" else if (path == "/") "mailbox" else "settings"
 		Html.page({
 			title: "${title} · Agent Relay",
 			head: [favicon, stylesheet],
 			body: [
-				if (auth) Html.div([Attr.class("auth-brand")], [wordmark]) else header(area, owner),
+				if (auth) Html.div([Attr.class("auth-brand")], [wordmark]) else header(path, owner),
 				Html.main([Attr.class(width)], [Html.h1([], [Html.text(title)])].concat(content)),
 			],
 		})
+	}
+
+	# Only elevated management pages share this shell. A boosted navigation
+	# replaces the body and title, leaving styles and scripts loaded once.
+	console : Req, Str, Str, Str, Html -> Res
+	console = |req, area, owner, title, main| {
+		caption = "${title} · Agent Relay"
+		body = [header(area, owner), main]
+		if req.is_htmx() {
+			return Html.response(Html.fragment([Html.title([], [Html.text(caption)])].concat(body)))
+		}
+		Html.document_response(
+			Html.document({
+				title: caption,
+				html_attrs: [Attr.lang("en")],
+				head: [
+					favicon,
+					stylesheet,
+					Html.link([Attr.rel("stylesheet"), Attr.href("/activity.css")]),
+					Html.meta([Attr.name("htmx-config"), Attr.content(htmx_config)]),
+					Html.script([Attr.src("/htmx-2.0.11.min.js"), Attr.defer], []),
+					Html.script([Attr.src("/activity.js"), Attr.defer], []),
+				],
+				body_attrs: [Htmx.sync("body:drop"), Attr.attr("hx-history", "false")],
+				body,
+			}),
+		)
 	}
 
 	header : Str, Str -> Html
@@ -46,7 +72,7 @@ Views :: [].{
 								Html.a([Attr.class("account"), Attr.href("/"), Attr.title("Open mailbox")], [avatar(owner), Html.text(owner)]),
 							],
 						),
-						Html.nav([Attr.aria("label", "Console")], tabs.map(|(href, label)| Html.a([Attr.href(href), Attr.when(area == href, Attr.aria("current", "page"))], [Html.text(label)]))),
+						Html.nav([Attr.aria("label", "Console")], tabs.map(|(href, label)| Html.a([Attr.href(href), Attr.when(href.starts_with("/manage"), Htmx.boost(True)), Attr.when(area == href, Attr.aria("current", "page"))], [Html.text(label)]))),
 					],
 				),
 			],
@@ -188,6 +214,20 @@ Views :: [].{
 	)
 	wordmark = Html.span([Attr.class("wordmark")], [mark, Html.text("Agent Relay")])
 }
+
+# No client-side snapshots of messages or credentials. Preserve same-origin
+# CSP and display validation errors from the installation form.
+htmx_config =
+	\\{
+	\\ "historyCacheSize":0, "refreshOnHistoryMiss":true, "historyRestoreAsHxRequest":false,
+	\\ "allowEval":false, "allowScriptTags":false, "includeIndicatorStyles":false,
+	\\ "reportValidityOfForms":true,
+	\\ "responseHandling":[
+	\\   {"code":"204","swap":false},
+	\\   {"code":"[23]..|422","swap":true},
+	\\   {"code":"[45]..","swap":false,"error":true}
+	\\ ]
+	\\}
 
 alert : Bool, Str -> Html
 alert = |active, label| Html.when(active, Html.p([Attr.role("alert")], [Html.text(label)]))

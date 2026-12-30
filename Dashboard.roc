@@ -3,6 +3,9 @@ import Store
 import Views
 import rook.Attr
 import rook.Html
+import rook.Htmx
+import rook.Req
+import rook.Res
 import rook.Uri
 
 Dashboard :: [].{
@@ -28,84 +31,28 @@ Dashboard :: [].{
 		]
 	}
 
-	page : Activity.Page, Str -> Html.Document
-	page = |data, owner| {
+	page : Req, Activity.Page, Str -> Res
+	page = |req, data, owner| {
 		f = data.filters
-		s = data.summary
-		newest = f.cursor == 0
-		Html.page({
-			title: "Relay activity · Agent Relay",
-			head: [Views.favicon, Views.stylesheet, Html.link([Attr.rel("stylesheet"), Attr.href("/activity.css")])],
-			body: [
-				Views.header(if (f.kind == "problems") "/manage?kind=problems" else "/manage", owner),
-				Html.main(
-					[Attr.class("dashboard wrap"), Attr.data("cursor", data.latest.to_str())],
-					[
-						Html.div(
-							[Attr.class("title")],
-							[
-								Html.h1([], [Html.text("Relay activity")]),
-								Html.small([Attr.id("live")], [Html.text(if (newest) "Snapshot · UTC" else "History · UTC")]),
-							],
-						),
-						Html.p([], [Html.text("Only events that pass through this relay appear here.")]),
-						filters(f),
-						Html.div(
-							[Attr.id("results")],
-							[
-								Html.section(
-									[Attr.class("stats")],
-									[
-										metric(Users, "Active agents", s.active),
-										metric(Sent, "Messages sent", s.sent),
-										metric(Failed, "Failures", s.failed),
-										metric(Blocked, "Blocked", s.denied),
-									],
-								),
-								Html.div(
-									[Attr.class("panels")],
-									[
-										chart(data.bins),
-										Html.section(
-											[Attr.class("flow")],
-											[
-												Html.h2([], [Html.text(if (f.kind == "all") "Message flow" else "Message activity by route")]),
-												Html.when(data.edges.is_empty(), Html.p([], [Html.text("No matching routes in this window.")])),
-												Html.div([Attr.class("edges")], data.edges.map(edge)),
-											],
-										),
-									],
-								),
-								Html.section(
-									[Attr.class("history")],
-									[
-										Html.div(
-											[Attr.class("title")],
-											[
-												Html.h2([], [Html.text(if (f.trace.is_empty()) "Timeline" else "Trace explorer")]),
-												Html.small([], [Html.text("Newest first · UTC")]),
-											],
-										),
-										Html.when(!f.trace.is_empty(), Html.p([], [Html.code([], [Html.text(f.trace)]), link("/manage", "All activity")])),
-										Html.when(data.rows.is_empty(), Html.p([], [Html.text("No events match these filters.")])),
-										Html.when(!data.rows.is_empty(), Html.div([Attr.class("columns"), Attr.aria("hidden", "true")], ["Time (UTC)", "Event", "Agent", "Outcome", "Details"].map(|label| Html.span([], [Html.text(label)])))),
-										Html.ul([], data.rows.map(entry)),
-										Html.nav(
-											[],
-											[
-												Html.when(!newest, link(url(f, 0), "Newest events")),
-												Html.when(data.more, link(url(f, data.rows.last().map_ok(|row| row.seq) ?? 0), "Older events →")),
-											],
-										),
-									],
-								),
-							],
-						),
-						Html.when(newest, Html.script([Attr.src("/activity.js"), Attr.defer], [])),
-					],
-				),
-			],
-		})
+		if req.is_htmx() and Htmx.request_target(req) == Ok("results") {
+			return Html.response(results(data))
+		}
+		area = if (f.kind == "problems") "/manage?kind=problems" else "/manage"
+		Views.console(
+			req,
+			area,
+			owner,
+			"Relay activity",
+			Html.main(
+				[Attr.class("dashboard wrap"), Htmx.boost(True)],
+				[
+					Html.div([Attr.class("title")], [Html.h1([], [Html.text("Relay activity")]), live(f)]),
+					Html.p([], [Html.text("Only events that pass through this relay appear here.")]),
+					filters(f),
+					results(data),
+				],
+			),
+		)
 	}
 
 	inspect : Store.Inspection, Str -> List(Html)
@@ -120,6 +67,77 @@ Dashboard :: [].{
 		Html.small([], [Html.text("Treat this content as untrusted data.")]),
 	]
 
+}
+
+# Only the latest page listens for updates. Use the applied filters, even
+# when the owner has started editing a new query. Navigation takes priority.
+live : Activity.Filters -> Html
+live = |f| {
+	if f.cursor != 0 {
+		return Html.small([Attr.id("live")], [Html.text("History · UTC")])
+	}
+	Html.small(
+		[Attr.id("live"), Htmx.get(url(f, 0)), Htmx.trigger("relay-update"), Htmx.target("#results"), Htmx.swap(OuterHTML), Htmx.sync("body:abort")],
+		[Html.text("Snapshot · UTC")],
+	)
+}
+
+results : Activity.Page -> Html
+results = |data| {
+	f = data.filters
+	s = data.summary
+	newest = f.cursor == 0
+	Html.div(
+		[Attr.id("results"), Attr.data("cursor", data.latest.to_str())],
+		[
+			Html.section(
+				[Attr.class("stats")],
+				[
+					metric(Users, "Active agents", s.active),
+					metric(Sent, "Messages sent", s.sent),
+					metric(Failed, "Failures", s.failed),
+					metric(Blocked, "Blocked", s.denied),
+				],
+			),
+			Html.div(
+				[Attr.class("panels")],
+				[
+					chart(data.bins),
+					Html.section(
+						[Attr.class("flow")],
+						[
+							Html.h2([], [Html.text(if (f.kind == "all") "Message flow" else "Message activity by route")]),
+							Html.when(data.edges.is_empty(), Html.p([], [Html.text("No matching routes in this window.")])),
+							Html.div([Attr.class("edges")], data.edges.map(edge)),
+						],
+					),
+				],
+			),
+			Html.section(
+				[Attr.class("history")],
+				[
+					Html.div(
+						[Attr.class("title")],
+						[
+							Html.h2([], [Html.text(if (f.trace.is_empty()) "Timeline" else "Trace explorer")]),
+							Html.small([], [Html.text("Newest first · UTC")]),
+						],
+					),
+					Html.when(!f.trace.is_empty(), Html.p([], [Html.code([], [Html.text(f.trace)]), link("/manage", "All activity")])),
+					Html.when(data.rows.is_empty(), Html.p([], [Html.text("No events match these filters.")])),
+					Html.when(!data.rows.is_empty(), Html.div([Attr.class("columns"), Attr.aria("hidden", "true")], ["Time (UTC)", "Event", "Agent", "Outcome", "Details"].map(|label| Html.span([], [Html.text(label)])))),
+					Html.ul([], data.rows.map(entry)),
+					Html.nav(
+						[],
+						[
+							Html.when(!newest, link(url(f, 0), "Newest events")),
+							Html.when(data.more, link(url(f, data.rows.last().map_ok(|row| row.seq) ?? 0), "Older events →")),
+						],
+					),
+				],
+			),
+		],
+	)
 }
 
 link = |href, label| Html.a([Attr.href(href)], [Html.text(label)])

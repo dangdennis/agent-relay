@@ -1,4 +1,5 @@
 # Adapted from Rook v0.3.0 examples/agents/Web.roc, UPL-1.0.
+import "assets/htmx-2.0.11.min.js" as htmx_script : Str
 import "assets/activity.js" as activity_script : Str
 import "assets/relay.css" as relay_css : Str
 import "assets/activity.css" as activity_css : Str
@@ -13,6 +14,7 @@ import rook.Csp
 import rook.Csrf
 import rook.Duration
 import rook.Html
+import rook.Htmx
 import rook.KeyRing
 import rook.Layer
 import rook.LocalUrl
@@ -163,6 +165,7 @@ login! = |ctx, req| {
 pages : List(Route.Action(Web.Context, Res, Route.Errors([])))
 pages = [
 	Route.get("/activity.css").handle(|_| Ok(Res.text(activity_css).with_content_type("text/css; charset=utf-8"))),
+	Route.get("/htmx-2.0.11.min.js").handle(|_| Ok(Res.text(htmx_script).with_content_type("text/javascript; charset=utf-8").add_header("Cache-Control", "public, max-age=31536000, immutable"))),
 	Route.get("/activity.js").handle(|_| Ok(Res.text(activity_script).with_content_type("text/javascript; charset=utf-8"))),
 	Route.get("/manage").handle(signed_in(manage!)),
 	Route.get("/manage/agents").handle(signed_in(manage!)),
@@ -216,7 +219,11 @@ signed_in = |next!| |i| match login!(i.context, i.request) {
 	Ok(login) => next!(i.request, i.context, login)
 	Err(NotLoggedIn) => {
 		target = "/login?${Uri.build_query([("next", i.request.target())])}"
-		Ok(Res.redirect(LocalUrl.parse(target) ?? "/login").no_store())
+		url = LocalUrl.parse(target) ?? "/login"
+		if i.request.is_htmx() and i.request.path().starts_with("/manage") {
+			return Ok(Htmx.redirect(Res.no_content(), url).no_store())
+		}
+		Ok(Res.redirect(url).no_store())
 	}
 	Err(Unavailable) => Err(Unavailable)
 }
@@ -227,17 +234,35 @@ disconnect! = |req, ctx, login| {
 	Ok(Res.redirect("/"))
 }
 
-page : Req, Web.Context, { title : Str, status : Status, owner : Str }, (Html -> List(Html)) -> Answer
-page = |req, ctx, { title, status, owner }, body| {
+Page : { title : Str, status : Status, owner : Str }
+
+page : Req, Web.Context, Page, (Html -> List(Html)) -> Answer
+page = |req, ctx, info, body| form_page(req, ctx, info.status, |csrf| Html.document_response(Views.document(req.path(), info.owner, info.title, body(csrf))))
+
+# Called only after manage! has verified both the login and the elevation.
+settings : Req, Web.Context, Page, (Html -> List(Html)) -> Answer
+settings = |req, ctx, info, body| form_page(
+	req,
+	ctx,
+	info.status,
+	|csrf| {
+		area = if (req.path() == "/manage/message") "/manage" else "/manage/agents"
+		main = Html.main([Attr.class("settings"), Htmx.boost(True)], [Html.h1([], [Html.text(info.title)])].concat(body(csrf)))
+		Views.console(req, area, info.owner, info.title, main)
+	},
+)
+
+form_page : Req, Web.Context, Status, (Html -> Res) -> Answer
+form_page = |req, ctx, status, render| {
 	session = ctx.site.session()
 	(token, kept) = Csrf.token(req, Session.load(req, session), ctx.csrf) ? |_| Unavailable
-	document = Views.document(req.path(), owner, title, body(Csrf.hidden_input(token)))
+	res = render(Csrf.hidden_input(token))
 	bound = if req.path() == "/oauth/authorize" and req.method() == GET {
 		kept.insert("consent", Codec.sha256_hex(req.target().to_utf8()))
 	} else {
 		kept
 	}
-	Session.save(Html.document_response(document).with_status(status).no_store(), bound, session).map_err(|_| Unavailable)
+	Session.save(res.with_status(status).no_store(), bound, session).map_err(|_| Unavailable)
 }
 
 login_page : Req, Web.Context, { status : Status, problem : Str } -> Answer
@@ -389,28 +414,34 @@ manage! = |req, ctx, login| {
 	until = I64.from_str(session.get("activity_until") ?? "") ?? 0
 	peer = Security.peer(login.owner()) ? |_| Unavailable
 	if until <= now.to_unix_seconds() {
+		if req.is_htmx() {
+			return Ok(Htmx.redirect(Res.no_content(), "/manage").no_store())
+		}
 		return match req.path() {
 			"/manage/agents" if req.method() == GET => page(req, ctx, { owner: login.owner(), title: "Manage agents", status: 403 }, |csrf| Dashboard.unlock(csrf, peer, Directory))
 			"/manage" => page(req, ctx, { owner: login.owner(), title: "Relay activity", status: 200 }, |csrf| Dashboard.unlock(csrf, peer, if (req.query("kind") == Ok("problems")) Failures else Overview))
 			_ => Ok(Res.forbidden().no_store())
 		}
 	}
-	match req.path() {
+	if req.path() == "/manage/events" {
+		return Activity.updates!(ctx.db, req).map_err(|_| Unavailable)
+	}
+	response = match req.path() {
 		"/manage/agents" => directory!(req, ctx, login)
-		"/manage/events" => Activity.updates!(ctx.db, req).map_err(|_| Unavailable)
 		"/manage/message" => {
 			trace = req.query("trace") ?? ""
 			found = Store.inspect!(ctx.db, ctx.vault, login.owner(), req.query("id") ?? "", trace) ? |_| Unavailable
 			match found {
 				None => Ok(Res.not_found().no_store())
-				Some(msg) => page(req, ctx, { owner: login.owner(), title: "Message inspector", status: 200 }, |_| Dashboard.inspect(msg, trace))
+				Some(msg) => settings(req, ctx, { owner: login.owner(), title: "Message inspector", status: 200 }, |_| Dashboard.inspect(msg, trace))
 			}
 		}
 		_ => {
 			data = Activity.load!(ctx.db, Activity.filters(req)) ? |_| Unavailable
-			Ok(Html.document_response(Dashboard.page(data, login.owner())).no_store())
+			Ok(Dashboard.page(req, data, login.owner()))
 		}
-	}
+	}?
+	Ok(Htmx.vary(response).add_vary("HX-Target").no_store())
 }
 
 session_digest : Req, Web.Context -> Str
@@ -420,9 +451,9 @@ directory! : Req, Web.Context, Logins.Login => Answer
 directory! = |req, ctx, login| {
 	selection = if req.method() == POST {
 		match Registry.change!(ctx.db, { actor: login.owner(), session: session_digest(req, ctx) }, req.form()?) {
-			Ok(change) if change.secret.is_empty() => return Ok(Res.redirect(LocalUrl.parse("/manage/agents?id=${change.id}") ?? "/manage/agents").no_store())
+			Ok(change) if change.secret.is_empty() and !req.is_htmx() => return Ok(Res.redirect(LocalUrl.parse("/manage/agents?id=${change.id}") ?? "/manage/agents").no_store())
 			Ok(change) => change
-			Err(Invalid(reason)) => return page(req, ctx, { owner: login.owner(), title: "Check agent settings", status: 422 }, |_| [Html.p([], [Html.text(reason)]), Html.a([Attr.href("/manage/agents")], [Html.text("Return to agents")])])
+			Err(Invalid(reason)) => return settings(req, ctx, { owner: login.owner(), title: "Check agent settings", status: 422 }, |_| [Html.p([], [Html.text(reason)]), Html.a([Attr.href("/manage/agents")], [Html.text("Return to agents")])])
 			Err(Storage) => return Err(Unavailable)
 		}
 	} else {
@@ -432,11 +463,17 @@ directory! = |req, ctx, login| {
 	if !selection.id.is_empty() {
 		match agents.find_first(|a| a.id == selection.id) {
 			Err(_) => Ok(Res.not_found().no_store())
-			Ok(a) => page(req, ctx, { owner: login.owner(), title: a.name, status: 200 }, |csrf| AgentsPage.detail(csrf, agents, a, ctx.origin.to_str(), selection.secret))
+			Ok(a) => {
+				res = settings(req, ctx, { owner: login.owner(), title: a.name, status: 200 }, |csrf| AgentsPage.detail(csrf, agents, a, ctx.origin.to_str(), selection.secret))?
+				if req.is_htmx() and req.method() == POST {
+					return Ok(Htmx.replace_url_header(res, "/manage/agents?id=${a.id}"))
+				}
+				Ok(res)
+			}
 		}
 	} else if req.query("install") == Ok("1") {
-		page(req, ctx, { owner: login.owner(), title: "Install agent", status: 200 }, |csrf| AgentsPage.install(csrf, agents))
+		settings(req, ctx, { owner: login.owner(), title: "Install agent", status: 200 }, |csrf| AgentsPage.install(csrf, agents))
 	} else {
-		page(req, ctx, { owner: login.owner(), title: "Agents", status: 200 }, |_| AgentsPage.index(agents))
+		settings(req, ctx, { owner: login.owner(), title: "Agents", status: 200 }, |_| AgentsPage.index(agents))
 	}
 }
