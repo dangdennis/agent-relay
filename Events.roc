@@ -54,7 +54,7 @@ Events :: [].{
 			id = Jobs.Id.parse("evt_${message}_${row.sid}") ? |_| Storage
 			added = Jobs.enqueue!(tx, { id, stage: "notify", input: Json.to_str({ message, sid: row.sid }) }, Jobs.now!()) ? |_| Storage
 			if added == Added {
-				lifecycle!(tx, message, id.to_str(), "delivery.queued") ? |_| Storage
+				lifecycle!(tx, message, id.to_str(), Queued) ? |_| Storage
 			}
 		}
 		Ok({})
@@ -72,8 +72,8 @@ Events :: [].{
 		start = SQLite.transaction!(db, |tx| prepare_delivery!(tx, sid, message, job))
 		target = match start {
 			Err(_) => return { next: Retry("storage"), writes: [] }
-			Ok(Skip) => return { next: Complete, writes: [Exec(|tx| lifecycle!(tx, message, event, "delivery.skipped"))] }
-			Ok(Defer) => return { next: SleepFor("notify", Duration.minutes(1)), writes: [Exec(|tx| lifecycle!(tx, message, event, "delivery.deferred"))] }
+			Ok(Skip) => return { next: Complete, writes: [Exec(|tx| lifecycle!(tx, message, event, Skipped))] }
+			Ok(Defer) => return { next: SleepFor("notify", Duration.minutes(1)), writes: [Exec(|tx| lifecycle!(tx, message, event, Deferred))] }
 			Ok(Ready(row)) => row
 		}
 		sealed = target.sealed
@@ -109,12 +109,19 @@ Events :: [].{
 	}
 }
 
-lifecycle! : Sqlite.Transaction, Str, Str, Str => Try({}, Sqlite.QueryError)
-lifecycle! = |tx, message, event, kind| tx.execute!({ query: lifecycle_sql, params: { message, event, kind } })
+lifecycle! : Sqlite.Transaction, Str, Str, [Queued, Skipped, Deferred] => Try({}, Sqlite.QueryError)
+lifecycle! = |tx, message, event, phase| {
+	outcome_code = match phase {
+		Queued => "queued"
+		Skipped => "skipped"
+		Deferred => "deferred"
+	}
+	tx.execute!({ query: lifecycle_sql, params: { message, event, outcome_code } })
+}
 
 lifecycle_sql =
 	\\INSERT INTO relay_events(trace_id,message_id,notification_id,actor_kind,recipient,event_type,outcome)
-	\\SELECT trace_id,message_id,:event,'system',recipient,:kind,substr(:kind,10) FROM message_context WHERE message_id=:message
+	\\SELECT trace_id,message_id,:event,'system',recipient,'delivery.'||:outcome_code,:outcome_code FROM message_context WHERE message_id=:message
 
 prepare_delivery! : Sqlite.Transaction, Str, Str, Jobs.Job => Try([Skip, Defer, Ready({ sealed : Str, stamp : Str, attempt : Str })], Sqlite.QueryError)
 prepare_delivery! = |tx, sid, message, job| {

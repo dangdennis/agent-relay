@@ -513,6 +513,7 @@ class Receiver(BaseHTTPRequestHandler):
     """Only the test build routes callbacks to this loopback listener."""
 
     pause = None
+    retry_once = False
 
     def wait_if_paused(self, kind):
         pause = self.pause
@@ -560,7 +561,8 @@ class Receiver(BaseHTTPRequestHandler):
             self.send_response(410)
         else:
             assert self.path == "/test" and signed == f"{new} {old}"
-            self.send_response(204)
+            self.send_response(503 if Receiver.retry_once else 204)
+            Receiver.retry_once = False
         self.end_headers()
 
 
@@ -937,6 +939,23 @@ def check_traces(fixture):
         lease = call(dot, "claim_message", id=child["id"], key="take")
         ack = call(dot, "acknowledge_message", **lease, key="stop")
         assert ack and call(dot, "acknowledge_message", **lease, key="stop") == ack
+        Receiver.retry_once = True
+        transient = call(dot, "send_message", **dict(send, key="retry"))
+        wait_for_attempts(sid, ["204", "503"])
+        with database() as db:
+            db.execute("UPDATE rook_jobs SET available=0 WHERE stage='notify' AND state='pending'")
+        assert call(dot, "send_message", **dict(send, key="retry")) == transient
+        wait_for_attempts(sid, ["204", "503", "204"])
+        with database() as db:
+            attempts = db.execute(
+                "SELECT event_type,notification_id FROM relay_events WHERE message_id=? "
+                "AND notification_id IS NOT NULL ORDER BY seq", (transient["id"],)
+            ).fetchall()
+            assert len({a[1] for a in attempts}) == 1
+            assert [a[0] for a in attempts] == [
+                "delivery.queued", "delivery.started", "delivery.retry_scheduled",
+                "delivery.retried", "delivery.accepted",
+            ]
         other = call(duet, "send_message", recipient="dot", key="other", body="Separate")
         assert call(dot, "claim_message", id="secret-id-marker", key="denied") is None
         with database() as db:
