@@ -114,13 +114,14 @@ Store :: [].{
 	)
 
 	Error : [Storage, Refused(Str, Str)]
-	Mutation : [Send(Str, Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
+	Mutation : [Send(Str, Str), Related(Str, Str, Str, Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
 
 	write! : Sqlite.Db, Vault, Security.Grant, Str, Mutation => Try(JsonValue, Error)
 	write! = |db, vault, actor, key, mutation| {
 		owner = actor.owner
 		# Preserve the serialized v1 fingerprint, including unused fields, across upgrades.
 		(op, recipient, body, id, lease) = match mutation {
+			Related(message, token, dest, text) => ("send_related", dest, text, message, token)
 			Send(dest, text) => ("send_message", dest, text, "", "")
 			Claim(message) => ("claim_message", "", "", message, "")
 			Reply(message, token, text) => ("reply_message", "", text, message, token)
@@ -156,7 +157,7 @@ Store :: [].{
 				value = JsonValue.parse(result) ? |_| Storage
 				message = (value.get("id") ?? Null).as_str() ? |_| Storage
 				# A saved send or reply is still subject to its original route.
-				if replay and (op == "send_message" or op == "reply_message") {
+				if replay and (op == "send_message" or op == "send_related" or op == "reply_message") {
 					target : Str
 					target = SQLite.query("SELECT recipient FROM messages WHERE id=:message AND sender=:owner").one!(conn, { message, owner }) ? |_| Storage
 					allowed!(conn, owner, target)?
@@ -225,6 +226,23 @@ thread_sql =
 apply! : Sqlite.Transaction, Vault, Str, Str, Store.Mutation => Try(Str, Store.Error)
 apply! = |tx, vault, owner, fresh, mutation| match mutation {
 	Send(dest, body) => insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread: fresh, parent: "" }, body)
+	Related(id, lease, dest, body) => {
+		# Each recipient gets its own envelope and trace. Only the owner journal
+		# connects the two. A handoff never closes or exposes the source claim.
+		conn = SQLite.within(tx)
+		source : [Some(Str), None]
+		source = SQLite.query(source_sql).optional!(conn, { id, owner, lease, dest }) ? |_| Storage
+		cause = match source {
+			None => return Err(Refused("unavailable", "A fresh claimed root without a prior handoff is required."))
+			Some(event) => event
+		}
+		result = insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread: fresh, parent: "" }, body)?
+		handoff : Str
+		handoff = SQLite.query(handoff_sql).one!(conn, { cause, id, dest }) ? |_| Storage
+		_seq : I64
+		_seq = SQLite.query(link_sql).one!(conn, { handoff, id, fresh }) ? |_| Storage
+		Ok(result)
+	}
 	Claim(id) => {
 		acquired : [Some(Str), None]
 		acquired = SQLite.query(claim_sql).optional!(SQLite.within(tx), { owner, id, lease: fresh }) ? |_| Storage
@@ -306,3 +324,22 @@ allowed! = |conn, sender, recipient| {
 		Err(Refused("recipient", "Recipient is not permitted."))
 	}
 }
+
+# Limit related sends to one hop and one branch per root. Check both sides of the link
+# in the same immediate transaction as the insert.
+source_sql =
+	\\SELECT e.event_id FROM messages m JOIN relay_events e ON e.message_id=m.id AND e.event_type='message.claimed'
+	\\WHERE m.id=:id AND m.recipient=:owner AND m.lease=:lease AND m.state='claimed' AND m.until_at>unixepoch()
+	\\ AND m.parent IS NULL AND m.sender<>:dest
+	\\ AND NOT EXISTS(SELECT 1 FROM relay_events h WHERE h.message_id=m.id AND h.event_type IN ('message.linked','message.handoff'))
+	\\ORDER BY e.seq DESC LIMIT 1
+
+link_sql =
+	\\INSERT INTO relay_events(trace_id,message_id,parent_event_id,parent_message_id,actor_kind,actor,recipient,event_type,operation,outcome)
+	\\SELECT trace_id,message_id,:handoff,:id,'agent',sender,recipient,'message.linked','send_related','linked'
+	\\FROM message_context WHERE message_id=:fresh RETURNING seq
+
+handoff_sql =
+	\\INSERT INTO relay_events(trace_id,message_id,parent_event_id,actor_kind,actor,recipient,event_type,operation,outcome)
+	\\SELECT trace_id,message_id,:cause,'agent',recipient,:dest,'message.handoff','send_related','linked'
+	\\FROM message_context WHERE message_id=:id RETURNING event_id

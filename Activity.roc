@@ -101,13 +101,23 @@ link_sql =
 
 # Use the timestamp plus the unique sequence as a stable key for tied seconds,
 # including historical records imported out of chronological order.
+# A handoff joins two independent, participant-private threads. Expand both
+# directions only in the elevated owner's timeline.
 timeline_sql =
+	\\WITH related AS (
+	\\ SELECT h.trace_id AS child,c.trace_id AS parent FROM relay_events h
+	\\ JOIN relay_events c ON c.event_id=h.parent_event_id AND c.event_type='message.handoff'
+	\\ WHERE h.event_type='message.linked' AND :trace<>''
+	\\), selected AS (
+	\\ SELECT :trace UNION SELECT child FROM related WHERE parent=:trace
+	\\ UNION SELECT parent FROM related WHERE child=:trace
+	\\)
 	\\SELECT seq,datetime(created,'unixepoch') AS at,event_id,trace_id AS trace,
 	\\ coalesce(parent_event_id,parent_message_id,'') AS parent,coalesce(message_id,'') AS message,
 	\\ coalesce(actor,actor_kind) AS actor,coalesce(recipient,'') AS recipient,event_type AS kind,
 	\\ coalesce(operation,'') AS operation,outcome,coalesce(reason,'') AS reason,source
 	\\FROM relay_events
-	\\WHERE created>=:since AND (:trace='' OR trace_id=:trace) AND (${category})
+	\\WHERE created>=:since AND (:trace='' OR trace_id IN (SELECT * FROM selected)) AND (${category})
 	\\ AND (:cursor=0 OR (created,seq)<(SELECT created,seq FROM relay_events WHERE seq=:cursor))
 	\\ AND (:search='' OR instr(lower(event_type),lower(:search))>0 OR instr(lower(actor),lower(:search))>0
 	\\   OR instr(lower(recipient),lower(:search))>0 OR instr(trace_id,:search)>0 OR instr(message_id,:search)>0

@@ -36,7 +36,7 @@ Mailbox :: [].{
 		write = access.scopes.contains("mail:write") and policy.read_only == 0
 		testing = policy.status == "testing"
 		catalog = if policy.directory == 1 and !testing {
-			definitions.append(peers_tool)
+			definitions.append(peers_tool).append(related_tool)
 		} else {
 			definitions
 		}
@@ -63,7 +63,7 @@ Mailbox :: [].{
 					Ok(value) => Done(value)
 					Err(Refused(code, reason)) => {
 						hint = match call.tool() {
-							"claim_message" | "reply_message" | "acknowledge_message" => Mcp.text_argument(call, "id") ?? ""
+							"send_related" | "claim_message" | "reply_message" | "acknowledge_message" => Mcp.text_argument(call, "id") ?? ""
 							_ => ""
 						}
 						_ = Audit.refused!(conn, owner, call.tool(), code, hint)
@@ -130,6 +130,7 @@ perform! = |access, call, allowed, testing| {
 		"list_peers" => return peers!(access.db, actor, field("after"))
 		"list_inbox" => return messages(Store.read!(access.db, access.vault, actor, Inbox)?)
 		"get_thread" => return messages(Store.read!(access.db, access.vault, actor, Thread(field("thread")))?)
+		"send_related" => Related(field("id"), field("lease"), field("recipient"), field("body"))
 		"send_message" => Send(field("recipient"), field("body"))
 		"claim_message" => Claim(field("id"))
 		"reply_message" => Reply(field("id"), field("lease"), field("body"))
@@ -138,7 +139,7 @@ perform! = |access, call, allowed, testing| {
 	}
 	result = Store.write!(access.db, access.vault, actor, field("key"), mutation)?
 	match mutation {
-		Send(_, _) | Reply(_, _, _) => Jobs.wake!()
+		Send(_, _) | Related(_, _, _, _) | Reply(_, _, _) => Jobs.wake!()
 		Claim(_) | Acknowledge(_, _) => {}
 	}
 	Ok(result)
@@ -146,6 +147,9 @@ perform! = |access, call, allowed, testing| {
 
 messages : List(Store.Message) -> Try(JsonValue, Store.Error)
 messages = |rows| JsonValue.parse(Json.to_str({ messages: rows })).map_err(|_| Storage)
+
+related_tool : Spec
+related_tool = { name: "send_related", description: "Send one separately authored summary of a claimed root request to another approved peer. No original content is copied. Finish the original claim separately.", fields: ["id", "lease", "recipient", "body", "key"], read_only: False }
 
 peers_tool : Spec
 peers_tool = { name: "list_peers", description: "List permitted send destinations. Start with '-' and pass the last ID to continue.", fields: ["after"], read_only: True }

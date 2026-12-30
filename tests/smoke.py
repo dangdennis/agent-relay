@@ -1075,7 +1075,7 @@ def elevated_browser():
     return elevated
 
 
-def check_registry(binary):
+def check_registry(binary, fixture):
     with running(binary):
         dot = authorize("dot")[1]["access_token"]
         duet = authorize("duet")[1]["access_token"]
@@ -1158,6 +1158,24 @@ def check_registry(binary):
         change("routes", peer="dot", direction="both")
         assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
         assert [p["id"] for p in call(dot, "list_peers", after="-")["peers"]] == ["atlas","duet"]
+        related = dict(**claim, recipient="duet", body="Only this summary", key="handoff")
+        assert call(dot, "send_related", **dict(related, lease="bad")) is None
+        branch = call(dot, "send_related", **related)
+        assert branch and branch == call(dot, "send_related", **related)
+        assert call(dot, "send_related", **dict(related, key="duplicate")) is None
+        assert call(atlas, "get_thread", thread=branch["thread"]) == {"messages": []}
+        branch_item, = call(duet, "get_thread", thread=branch["thread"])["messages"]
+        branch_claim = call(duet, "claim_message", id=branch["id"], key="branch")
+        assert call(duet, "send_related", **branch_claim, recipient="atlas", body="stop", key="nested") is None
+        assert branch_item["body"] == related["body"] and msg["id"] not in str(branch_item)
+        with database() as db:
+            parent, child = [db.execute("SELECT trace_id FROM relay_threads WHERE thread=?", (m["thread"],)).fetchone()[0]
+                             for m in (msg, branch)]
+            assert parent != child
+        for trace in (parent, child):
+            timeline = http("/manage?trace=" + trace, cookie=browser)[0]
+            assert msg["id"] in timeline and branch["id"] in timeline and "message.linked" in timeline
+            assert private["id"] not in timeline
         reply = call(dot, "reply_message", **answer)
         assert reply and call(atlas, "list_inbox")["messages"][0]["id"] == reply["id"]
         assert call(duet, "list_inbox")["messages"][0]["id"] == private["id"]
@@ -1172,7 +1190,7 @@ def check_registry(binary):
         control("duet", "read-only")
         assert call(atlas, "claim_message", id=reply["id"], key="blocked") is None
         control("duet", "read-write")
-    with running(binary):
+    with running(fixture):
         assert call(atlas, "list_agents")["self"] == "atlas"
         replacement = code(change("rotate", 200, transport="poll"))
         http("/mcp", {}, token=atlas, status=(401,))
@@ -1183,12 +1201,27 @@ def check_registry(binary):
             db.execute("UPDATE agent_enrollments SET expires=0")
         connect(replacement, status=403)
         pending = connect(code(change("rotate", 200, transport="poll")), exchange=False)
-        last = code(change("rotate", 200, transport="poll"))
+        last = code(change("rotate", 200, transport="push"))
         http("/oauth/token", pending, form=True, status=(400,))
         current = connect(last)[1]["access_token"]
         assert call(current, "list_agents")["status"] == "testing"
         change("activate", 422)
-        change("revoke")
+        probe, = call(current, "list_inbox")["messages"]
+        proof = call(current, "claim_message", id=probe["id"], key="verify")
+        assert call(current, "acknowledge_message", **proof, key="verified")
+        change("activate", 422)  # Push also needs a successful callback challenge.
+        subscription, sid = subscribe(current)
+        change("activate")
+        change("routes", peer="dot", direction="receive")
+        assert call(dot, "send_message", recipient="atlas", key="notify-atlas", body="Synthetic test")
+        wait_for_attempts(sid, ["204"])
+        with ThreadPoolExecutor(1) as pool:
+            with pause_callback("verification") as started:
+                renewal = pool.submit(rpc, current, "events/subscribe", subscription)
+                assert started.wait(timeout=6)
+                change("revoke")
+            assert "error" in renewal.result()
+        assert call(dot, "send_message", recipient="atlas", key="revoked", body="denied") is None
         change("resume", 422)
         change("rotate", 422, transport="poll")
         http("/mcp", {}, token=current, status=(401,))
@@ -1203,13 +1236,15 @@ def check_registry(binary):
                 "WHERE event_type='message.sent' AND message_id IN (?,?)", (msg["id"],reply["id"])
             ).fetchone() == (1, 2)
             assert db.execute("SELECT count(*) FROM agent_probes").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM subscriptions").fetchone() == (0,)
 
 
 def check_rollback(previous, binary, fallback, work):
     """Exercise a real older executable only when explicitly provided."""
     send = dict(recipient="duet", key="upgrade", body="Before migration")
     with running(previous, crash=True):
-        dot = authorize("dot")[1]["access_token"]
+        cid, tokens = authorize("dot")
+        dot = tokens["access_token"]
         duet = authorize("duet")[1]["access_token"]
         root = call(dot, "send_message", **send)
         with database() as db:
@@ -1238,6 +1273,13 @@ def check_rollback(previous, binary, fallback, work):
         ).fetchone()
         assert source == ("live" if version == 10 else "history")
         assert call(dot, "send_message", **send) == root
+        restored_dot = dot
+        refreshed = json.loads(http(
+            "/oauth/token", dict(client_id=cid, grant_type="refresh_token", refresh_token=tokens["refresh_token"]),
+            form=True,
+        )[0])
+        dot = refreshed["access_token"]
+        assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
         claim = call(duet, "claim_message", id=root["id"], key="claim")
         reply = call(duet, "reply_message", **claim, body="After migration", key="reply")
     expect_start_failure(previous)
@@ -1264,7 +1306,7 @@ def check_rollback(previous, binary, fallback, work):
         expect_start_failure(fallback)
     # A pre-upgrade snapshot is the only safe way back to the old schema.
     with running(previous, RELAY_DB=str(work / "snapshot.sqlite3")):
-        assert call(dot, "send_message", **send) == root
+        assert call(restored_dot, "send_message", **send) == root
         assert call(duet, "list_inbox")["messages"][0]["body"] == send["body"]
 
 
@@ -1272,7 +1314,7 @@ def run(fixture):
     binary = os.environ.get("RELAY_BIN", "build/relay")
     previous = os.environ.get("RELAY_PREVIOUS_BIN", binary)
     env["RELAY_DB"] = str(fixture.parent / "registry.sqlite3")
-    check_registry(binary)
+    check_registry(binary, fixture)
     env["RELAY_DB"] = str(fixture.parent / "dashboard.sqlite3")
     check_dashboard(binary)
     env["RELAY_DB"] = str(fixture.parent / "traces.sqlite3")
