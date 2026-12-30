@@ -81,3 +81,7 @@ The final write checks the grant and the original token or encrypted destination
 Completion sets `processed_at` in the reply or acknowledgement transaction. Legacy rows with no reliable completion record use `retention_fallback_at` for the upgrade time and leave `processed_at` null. Reads and cleanup share a 30-day cutoff measured in UTC. Cleanup sets `body` to an empty string and stamps `redacted_at` once. All timestamps are Unix seconds. Keep the message row, receipt fingerprints and results intact. The [upgrade test](#edit-and-verify) exercises startup cleanup and wakes the recurring job on disposable data.
 
 After an ambiguous timeout, retry with identical inputs and the original key. Keys are scoped by mailbox and operation. Replaying a claim returns its original lease even if expired. A receipt cannot deduplicate actions in external tools. See [security](security.md), [target architecture](architecture.md) and [consumer validation](platform-validation.md) before expanding the protocol.
+
+## Continuous integration
+
+The `Relay checks` GitHub Actions job runs mise setup and checks on pull requests and pushes to main. It uses a read-only token, pinned actions and cached tool and package downloads. Keep the job name stable for the required branch check. Update the mise version and checksum in the workflow and Dockerfile together.
