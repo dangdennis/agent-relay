@@ -75,9 +75,8 @@ Views :: [].{
 		Html.ul([], connections.map(|connection| connection_item(csrf, connection))),
 	]
 
-	security : Html, Str, Security.Policy, List(Security.Event) -> List(Html)
-	security = |csrf, owner, policy, events| {
-		peer = if (owner == "dot") "duet" else "dot"
+	security : Html, Str, Str, Security.Policy, List(Security.Event) -> List(Html)
+	security = |csrf, owner, peer, policy, events| {
 		choice = |action, label| Html.option([Attr.value(action)], [Html.text(label)])
 		choices = [
 			choice("", "Choose an action"),

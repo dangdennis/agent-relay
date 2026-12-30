@@ -270,13 +270,15 @@ security_page! = |req, ctx, login| {
 	conn = SQLite.pool(ctx.db)
 	policy = Security.policy!(conn) ? |_| Unavailable
 	events = Security.recent!(conn) ? |_| Unavailable
-	page(req, ctx, { title: "Relay security", status: 200 }, |csrf| Views.security(csrf, login.owner(), policy, events))
+	peer = Security.peer(login.owner()) ? |_| Unavailable
+	page(req, ctx, { title: "Relay security", status: 200 }, |csrf| Views.security(csrf, login.owner(), peer, policy, events))
 }
 
 control! : Req, Web.Context, Logins.Login => Answer
 control! = |req, ctx, login| {
 	actor = login.owner()
-	other = ctx.accounts.find_first(|check| check.name != actor) ? |_| Unavailable
+	peer = Security.peer(actor) ? |_| Unavailable
+	other = ctx.accounts.find_first(|check| check.name == peer) ? |_| Unavailable
 	form = req.form()?
 	submitted = { username: other.name, password: Password.new(form.get("password") ?? "") }
 	match SignIn.check!(SqliteAuth.throttle(ctx.db), ctx.rules, other.account, req, submitted)? {
@@ -287,10 +289,9 @@ control! = |req, ctx, login| {
 		}
 		Blocked(wait) => return Ok(Res.too_many_requests(wait))
 	}
-	action = form.get("action") ?? ""
-	match Security.change!(ctx.db, actor, action) {
-		Ok(_) if action == "revoke-all" => Ok(Res.redirect("/login").no_store())
-		Ok(_) => Ok(Res.redirect("/security").no_store())
+	match Security.change!(ctx.db, actor, form.get("action") ?? "") {
+		Ok(SessionsRevoked) => Ok(Res.redirect("/login").no_store())
+		Ok(PolicyChanged) => Ok(Res.redirect("/security").no_store())
 		Err(Invalid) => Ok(Res.bad_request("Choose a security action."))
 		Err(Storage) => Err(Unavailable)
 	}

@@ -17,6 +17,7 @@ Security :: [].{
 	]
 
 	Policy : { dot : I64, duet : I64, read_only : I64, paused : I64 }
+	Grant : { owner : Str, grant : Str }
 	Event : { stamp : Str, actor : Str, action : Str }
 	Alerts : { restricted : I64, failed_check : I64, failed_delivery : I64 }
 
@@ -33,13 +34,29 @@ Security :: [].{
 		_ => True
 	}
 
+	peer : Str -> Try(Str, [UnknownMailbox])
+	peer = |owner| match owner {
+		"dot" => Ok("duet")
+		"duet" => Ok("dot")
+		_ => Err(UnknownMailbox)
+	}
+
+	# Recheck after taking the write lock. A policy change or revocation
+	# can commit between OAuth authentication and the mailbox transaction.
+	can_write! : Sqlite.Transaction, Grant => Try(Bool, [Storage])
+	can_write! = |tx, actor| {
+		active : I64
+		active = SQLite.query("SELECT count(*) FROM relay_grants WHERE id=:grant AND owner=:owner AND expires>unixepoch() AND read_only=0 AND suspended=0").one!(SQLite.within(tx), actor) ? |_| Storage
+		Ok(active == 1)
+	}
+
 	recent! : SQLite.Connection => Try(List(Event), [Storage])
 	recent! = |conn| SQLite.query("SELECT datetime(created,'unixepoch') AS stamp,actor,action FROM security_events ORDER BY id DESC LIMIT 20").all!(conn, {}).map_err(|_| Storage)
 
 	denied! : Sqlite.Db, Str => Try({}, [Storage])
 	denied! = |db, actor| record!(SQLite.pool(db), actor, "verification-failed")
 
-	change! : Sqlite.Db, Str, Str => Try({}, [Invalid, Storage])
+	change! : Sqlite.Db, Str, Str => Try([PolicyChanged, SessionsRevoked], [Invalid, Storage])
 	change! = |db, actor, action| {
 		statements = match action {
 			"suspend-dot" => ["UPDATE relay_policy SET dot=1"]
@@ -62,11 +79,15 @@ Security :: [].{
 					tx.execute!({ query, params: {} }) ? |_| Storage
 				}
 				record!(SQLite.within(tx), actor, action)?
-				Ok({})
+				Ok(if (action == "revoke-all") SessionsRevoked else PolicyChanged)
 			},
 		)
 	}
 }
+
+expect Security.peer("dot") == Ok("duet")
+expect Security.peer("duet") == Ok("dot")
+expect Security.peer("other") == Err(UnknownMailbox)
 
 alert_sql =
 	\\SELECT (dot OR duet OR read_only OR paused) AS restricted,

@@ -194,12 +194,18 @@ subscription! = |db, grant, callback, call| {
 		}
 		Subscribe(request) => request
 	}
-	policy = Security.policy!(conn)?
-	if policy.paused != 0 or policy.read_only != 0 {
-		return Err(Paused)
+	reservation : [Some({ sealed : Str, expires : I64 }), None]
+	reservation = SQLite.query(prepare_sql).optional!(conn, { sid, grant }) ? |_| Storage
+	prior = match reservation {
+		Some(row) => row
+		None => {
+			policy = Security.policy!(conn)?
+			if policy.paused != 0 or policy.read_only != 0 {
+				return Err(Paused)
+			}
+			return Err(Storage)
+		}
 	}
-	prior : { sealed : Str, expires : I64 }
-	prior = SQLite.query(prepare_sql).one!(conn, { sid, grant }) ? |_| Storage
 	expected = prior.sealed
 	destination = if prior.expires == 0 {
 		match callback.register!({ subscription_id: sid, url, signing_secret: secret }) {
@@ -219,13 +225,16 @@ subscription! = |db, grant, callback, call| {
 	Ok(Object([("id", String(sid)), ("refreshBefore", String(refresh)), ("cursor", Null), ("truncated", Bool(False))]))
 }
 
+# The same grant must authorize both sides of the network call.
+can_subscribe = "c.id=:grant AND c.expires>unixepoch() AND c.paused=0 AND c.suspended=0 AND c.read_only=0"
+
 # Reserve new registrations before the challenge, without storing credentials.
 # An expiry of zero excludes pending rows from the console and delivery.
 # A renewal keeps its active destination until the replacement is verified.
 prepare_sql =
 	\\INSERT INTO subscriptions(sid,grant_id,sealed,expires)
-	\\SELECT :sid,id,hex(randomblob(16)),0 FROM relay_grants
-	\\WHERE id=:grant AND expires>unixepoch() AND paused=0 AND suspended=0 AND read_only=0
+	\\SELECT :sid,c.id,hex(randomblob(16)),0 FROM relay_grants c
+	\\WHERE ${can_subscribe}
 	\\ON CONFLICT(sid) DO UPDATE SET
 	\\  sealed=iif(subscriptions.expires>unixepoch(),subscriptions.sealed,excluded.sealed),
 	\\  expires=iif(subscriptions.expires>unixepoch(),subscriptions.expires,0)
@@ -240,8 +249,7 @@ renew_sql =
 	\\UPDATE subscriptions SET sealed=:sealed,expires=min(unixepoch()+:seconds,c.expires)
 	\\FROM relay_grants c
 	\\WHERE subscriptions.sid=:sid AND subscriptions.grant_id=:grant
-	\\  AND c.paused=0 AND c.suspended=0 AND c.read_only=0
-	\\  AND c.id=:grant AND c.expires>unixepoch() AND subscriptions.sealed=:expected
+	\\  AND ${can_subscribe} AND subscriptions.sealed=:expected
 	\\  AND (subscriptions.expires=0 OR subscriptions.expires>unixepoch())
 	\\RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch')
 
