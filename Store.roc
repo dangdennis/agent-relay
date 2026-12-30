@@ -1,5 +1,4 @@
 import Vault
-import Security
 import auth.Token
 import pf.Sqlite
 import rook.Codec
@@ -95,10 +94,9 @@ Store :: [].{
 			|tx| {
 				conn = SQLite.within(tx)
 				# A policy change or revocation may have won the write lock since authentication.
-				policy = Security.policy!(conn)?
 				active : I64
-				active = SQLite.query("SELECT count(*) FROM rook_oauth_connections WHERE id=:grant AND owner=:owner AND expires>unixepoch()").one!(conn, { grant, owner }) ? |_| Storage
-				if active != 1 or policy.read_only != 0 or Security.suspended(policy, owner) {
+				active = SQLite.query("SELECT count(*) FROM relay_grants WHERE id=:grant AND owner=:owner AND expires>unixepoch() AND read_only=0 AND suspended=0").one!(conn, { grant, owner }) ? |_| Storage
+				if active != 1 {
 					return Err(Refused("Mailbox write access disabled."))
 				}
 				saved : [Some({ fingerprint : Str, result : Str }), None]

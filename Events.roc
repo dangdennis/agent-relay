@@ -51,18 +51,14 @@ Events :: [].{
 			Err(_) => return { next: Fail("invalid notification"), writes: [] }
 		}
 		event = job.id.to_str()
-		found : Try([Some({ sealed : Str, stamp : Str, owner : Str }), None], Sqlite.QueryError)
+		found : Try([Some({ sealed : Str, stamp : Str, deferred : I64 }), None], Sqlite.QueryError)
 		found = SQLite.query(delivery_sql).optional!(SQLite.pool(db), { sid, message })
 		target = match found {
 			Err(_) => return { next: Retry("storage"), writes: [] }
 			Ok(None) => return { next: Complete, writes: [] }
 			Ok(Some(row)) => row
 		}
-		policy = match Security.policy!(SQLite.pool(db)) {
-			Ok(current) => current
-			Err(_) => return { next: Retry("storage"), writes: [] }
-		}
-		if policy.paused != 0 or Security.suspended(policy, target.owner) {
+		if target.deferred != 0 {
 			return { next: SleepFor("notify", Duration.minutes(1)), writes: [] }
 		}
 		sealed = target.sealed
@@ -113,8 +109,8 @@ active_sql =
 
 # Recheck the grant and pending state after queueing, before calling the network.
 delivery_sql =
-	\\SELECT s.sealed,c.owner,strftime('%Y-%m-%dT%H:%M:%SZ',m.created,'unixepoch') AS stamp
-	\\FROM subscriptions s JOIN rook_oauth_connections c ON s.grant_id=c.id
+	\\SELECT s.sealed,(c.paused OR c.suspended) AS deferred,strftime('%Y-%m-%dT%H:%M:%SZ',m.created,'unixepoch') AS stamp
+	\\FROM subscriptions s JOIN relay_grants c ON s.grant_id=c.id
 	\\JOIN messages m ON m.recipient=c.owner
 	\\WHERE s.sid=:sid AND m.id=:message AND m.state='pending'
 	\\  AND min(c.expires,s.expires)>unixepoch()
@@ -228,8 +224,8 @@ subscription! = |db, grant, callback, call| {
 # A renewal keeps its active destination until the replacement is verified.
 prepare_sql =
 	\\INSERT INTO subscriptions(sid,grant_id,sealed,expires)
-	\\SELECT :sid,id,hex(randomblob(16)),0 FROM rook_oauth_connections
-	\\WHERE id=:grant AND expires>unixepoch()
+	\\SELECT :sid,id,hex(randomblob(16)),0 FROM relay_grants
+	\\WHERE id=:grant AND expires>unixepoch() AND paused=0 AND suspended=0 AND read_only=0
 	\\ON CONFLICT(sid) DO UPDATE SET
 	\\  sealed=iif(subscriptions.expires>unixepoch(),subscriptions.sealed,excluded.sealed),
 	\\  expires=iif(subscriptions.expires>unixepoch(),subscriptions.expires,0)
@@ -242,8 +238,9 @@ cancel_sql = "DELETE FROM subscriptions WHERE sid=:sid AND grant_id=:grant AND e
 # Unsubscribe deletes the row, and a newer registration changes the token.
 renew_sql =
 	\\UPDATE subscriptions SET sealed=:sealed,expires=min(unixepoch()+:seconds,c.expires)
-	\\FROM rook_oauth_connections c
+	\\FROM relay_grants c
 	\\WHERE subscriptions.sid=:sid AND subscriptions.grant_id=:grant
+	\\  AND c.paused=0 AND c.suspended=0 AND c.read_only=0
 	\\  AND c.id=:grant AND c.expires>unixepoch() AND subscriptions.sealed=:expected
 	\\  AND (subscriptions.expires=0 OR subscriptions.expires>unixepoch())
 	\\RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch')

@@ -727,15 +727,24 @@ def check_controls(fixture):
         http("/security", token=dot, status=(303,))
         http("/security", dict(action="revoke-all"), form=True, cookie=sessions["dot"], status=(403,))
         control("dot", "revoke-all", password=env["DOT_PASSWORD"], status=403)
+        assert "failed password verification" in console("dot")
         control("dot", "unknown", status=400)
         control("dot", "suspend-duet")
+        assert "Relay restrictions are active" in console("duet")
         http("/mcp", {}, token=duet, status=(403,))
         assert call(dot, "list_agents")["self"] == "dot"
         queued = call(dot, "send_message", **send)
         assert queued
         with sqlite3.connect(env["RELAY_DB"]) as db:
             wait_for_deferred_job(db)
-        control("duet", "pause-webhooks")
+        # A previously started verification must not activate a subscription after pause.
+        with ThreadPoolExecutor(1) as pool:
+            with pause_callback("verification") as started:
+                pending = pool.submit(rpc, dot, "events/subscribe", sub)
+                assert started.wait(timeout=6)
+                control("duet", "pause-webhooks")
+            assert "error" in pending.result()
+            assert "Active inbox subscriptions · 0" in console("dot")
         control("dot", "read-only")
 
     with running(fixture), sqlite3.connect(env["RELAY_DB"]) as db:
@@ -759,6 +768,13 @@ def check_controls(fixture):
         db.commit()
         assert call(dot, "send_message", **send) == queued
         wait_for_attempts(sid, ["204"])
+        assert "Relay restrictions are active" not in console("duet")
+        db.executemany(
+            "INSERT INTO delivery_attempts(event,sid,status) VALUES(?,?,'timeout')",
+            [(f"timeout-{i}", sid) for i in range(3)],
+        )
+        db.commit()
+        assert "three webhook attempts failed" in console("dot")
         control("duet", "suspend-dot")
         http("/mcp", {}, token=dot, status=(403,))
         control("duet", "revoke-all")
@@ -778,7 +794,10 @@ def check_controls(fixture):
 
 def wait_for_deferred_job(db):
     for _ in range(60):
-        if db.execute("SELECT 1 FROM rook_jobs WHERE stage='notify' AND available>created").fetchone():
+        if db.execute(
+            "SELECT 1 FROM rook_jobs WHERE stage='notify' AND state='pending' "
+            "AND available>(unixepoch()+30)*1000"
+        ).fetchone():
             break
         time.sleep(0.1)
     else:

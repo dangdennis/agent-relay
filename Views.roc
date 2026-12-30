@@ -58,8 +58,11 @@ Views :: [].{
 		),
 	]
 
-	home : Html, List(Store.History), List(OAuth.Connection), List(Events.Subscription) -> List(Html)
-	home = |csrf, rows, connections, subscriptions| [
+	home : Html, List(Store.History), List(OAuth.Connection), List(Events.Subscription), Security.Alerts -> List(Html)
+	home = |csrf, rows, connections, subscriptions, alerts| [
+		alert(alerts.restricted != 0, "Relay restrictions are active."),
+		alert(alerts.failed_check != 0, "A security change failed password verification in the last 24 hours."),
+		alert(alerts.failed_delivery != 0, "At least three webhook attempts failed in the last hour. Check inboxes by polling."),
 		Html.p([], [Html.a([Attr.href("/security")], [Html.text("Security controls and activity")])]),
 		Html.small([], [Html.text(subscription_status(subscriptions))]),
 		Html.h2([], [Html.text("Recent messages")]),
@@ -84,7 +87,6 @@ Views :: [].{
 			if (policy.paused == 0) choice("pause-webhooks", "Pause all webhooks") else choice("resume-webhooks", "Resume webhooks"),
 			choice("revoke-all", "Revoke all connections and sign out everyone"),
 		]
-		alert = |active, label| Html.when(active, Html.p([Attr.role("alert")], [Html.text(label)]))
 		[
 			Html.a([Attr.href("/")], [Html.text("Back to ${owner} mailbox")]),
 			alert(policy.dot != 0, "Dot is suspended."),
@@ -137,6 +139,9 @@ Views :: [].{
 		\\.quiet{padding:0;margin:1rem 0;background:none;border:0;text-align:right}
 		\\[role=alert]{color:#a23226}
 }
+
+alert : Bool, Str -> Html
+alert = |active, label| Html.when(active, Html.p([Attr.role("alert")], [Html.text(label)]))
 
 subscription_status : List(Events.Subscription) -> Str
 subscription_status = |subscriptions| match subscriptions.first() {

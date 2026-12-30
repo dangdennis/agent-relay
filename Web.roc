@@ -44,8 +44,7 @@ Web :: [].{
 		vault : Vault,
 		site : Deployment,
 		csrf : Csrf.Config,
-		accounts : List(Auth),
-		checks : List({ name : Str, account : SignIn.Account }),
+		accounts : List({ name : Str, account : SignIn.Account, auth : Auth }),
 		rules : SignIn.Rules,
 		agents : OAuth,
 		runner : Runner,
@@ -81,13 +80,11 @@ Web :: [].{
 		window = Duration.minutes(15)
 		rules = { global: { max_failures: 50, window }, per_client: On({ max_failures: 10, window }) }
 		var $accounts = []
-		var $checks = []
 		for { name, password } in users {
 			stored = PasswordHash.hash!(password) ? |_| Fail("cannot hash the password of ${name}")
 			account = SignIn.Account.new({ username: name, password: stored })
 			account_auth = Auth.local({ storage: SqliteAuth.storage(db), owner: name, account, session: site.session(), rules }) ? |_| Fail("an account has no name")
-			$accounts = $accounts.append(account_auth)
-			$checks = $checks.append({ name, account })
+			$accounts = $accounts.append({ name, account, auth: account_auth })
 		}
 		agents = OAuth.new({
 			origin,
@@ -102,7 +99,7 @@ Web :: [].{
 		csrf = { ..Csrf.config(site.session()), exempt: OAuth.csrf_exempt.append("/mcp") }
 		schedules = [{ name: "retention", stage: "retention", every: Duration.minutes(15), input: "" }]
 		runner = Runner.start!({ ..Runner.defaults, every: Duration.seconds(15), schedules }) ? |_| Fail("job runner start failed")
-		Ok({ db, vault, site, csrf, accounts: $accounts, checks: $checks, rules, agents, runner, callback })
+		Ok({ db, vault, site, csrf, accounts: $accounts, rules, agents, runner, callback })
 	}
 
 	routes = Route.registry(
@@ -122,7 +119,7 @@ agent_endpoint = Route.post("/mcp").handle(|i| Ok(Mailbox.serve!(i.context, i.re
 login! : Web.Context, Req => Try(Logins.Login, [NotLoggedIn, Unavailable])
 login! = |ctx, req| {
 	for account in ctx.accounts {
-		match account.verify!(req) {
+		match account.auth.verify!(req) {
 			Ok(login) => return Ok(login)
 			Err(Unavailable) => return Err(Unavailable)
 			Err(NotLoggedIn) => {}
@@ -137,8 +134,8 @@ pages = [
 	Route.post("/logout").handle(
 		|i| {
 			for account in i.context.accounts {
-				if account.verify!(i.request).is_ok() {
-					return Ok(account.sign_out!(i.request, Res.redirect("/login"))?)
+				if account.auth.verify!(i.request).is_ok() {
+					return Ok(account.auth.sign_out!(i.request, Res.redirect("/login"))?)
 				}
 			}
 			Ok(Res.redirect("/login"))
@@ -211,7 +208,7 @@ sign_in! : Req, Web.Context, SignIn.Submitted => Answer
 sign_in! = |req, ctx, submitted| {
 	next = LocalUrl.parse(req.query("next") ?? "/") ?? "/"
 	for account in ctx.accounts {
-		match account.sign_in!(req, submitted, Res.redirect(next))? {
+		match account.auth.sign_in!(req, submitted, Res.redirect(next))? {
 			SignedIn(res) => return Ok(res)
 			Mismatch => {}
 			Blocked(wait) => return Ok(Res.too_many_requests(wait))
@@ -224,12 +221,13 @@ home! : Req, Web.Context, Logins.Login => Answer
 home! = |req, ctx, login| {
 	rows = Store.history!(ctx.db, ctx.vault, login.owner()) ? |_| Unavailable
 	subscriptions = Events.active!(SQLite.pool(ctx.db), login.owner()) ? |_| Unavailable
+	alerts = Security.alerts!(SQLite.pool(ctx.db)) ? |_| Unavailable
 	connections = OAuth.connections!(ctx.agents, login, req.time() ? |_| Unavailable)?
 	page(
 		req,
 		ctx,
 		{ title: "${login.owner()} mailbox", status: 200 },
-		|csrf| Views.home(csrf, rows, connections, subscriptions),
+		|csrf| Views.home(csrf, rows, connections, subscriptions, alerts),
 	)
 }
 
@@ -278,7 +276,7 @@ security_page! = |req, ctx, login| {
 control! : Req, Web.Context, Logins.Login => Answer
 control! = |req, ctx, login| {
 	actor = login.owner()
-	other = ctx.checks.find_first(|check| check.name != actor) ? |_| Unavailable
+	other = ctx.accounts.find_first(|check| check.name != actor) ? |_| Unavailable
 	form = req.form()?
 	submitted = { username: other.name, password: Password.new(form.get("password") ?? "") }
 	match SignIn.check!(SqliteAuth.throttle(ctx.db), ctx.rules, other.account, req, submitted)? {

@@ -6,7 +6,11 @@ Security :: [].{
 	schema = [
 		"CREATE TABLE relay_policy(id INTEGER PRIMARY KEY CHECK(id=1), dot INTEGER NOT NULL, duet INTEGER NOT NULL, read_only INTEGER NOT NULL, paused INTEGER NOT NULL) STRICT",
 		"INSERT INTO relay_policy VALUES(1,0,0,0,0)",
+		# Use one snapshot of grant and policy when reserving, finishing or delivering a callback.
+		"CREATE VIEW relay_grants AS SELECT c.id,c.owner,c.expires,p.read_only,p.paused,CASE c.owner WHEN 'dot' THEN p.dot WHEN 'duet' THEN p.duet ELSE 1 END AS suspended FROM rook_oauth_connections c JOIN relay_policy p ON p.id=1",
 		"CREATE TABLE security_events(id INTEGER PRIMARY KEY, created INTEGER NOT NULL DEFAULT(unixepoch()), actor TEXT NOT NULL, action TEXT NOT NULL) STRICT",
+		"CREATE INDEX failed_verification ON security_events(created) WHERE action='verification-failed'",
+		"CREATE INDEX failed_delivery ON delivery_attempts(created) WHERE status NOT GLOB '2[0-9][0-9]'",
 		"CREATE TRIGGER audit_grant AFTER INSERT ON rook_oauth_connections BEGIN INSERT INTO security_events(actor,action) VALUES(NEW.owner,'grant-created'); END",
 		"CREATE TRIGGER audit_disconnect AFTER DELETE ON rook_oauth_connections BEGIN INSERT INTO security_events(actor,action) VALUES(OLD.owner,'grant-removed'); END",
 		"CREATE TRIGGER audit_login AFTER INSERT ON rook_sessions BEGIN INSERT INTO security_events(actor,action) VALUES(NEW.owner,'signed-in'); END",
@@ -14,6 +18,10 @@ Security :: [].{
 
 	Policy : { dot : I64, duet : I64, read_only : I64, paused : I64 }
 	Event : { stamp : Str, actor : Str, action : Str }
+	Alerts : { restricted : I64, failed_check : I64, failed_delivery : I64 }
+
+	alerts! : SQLite.Connection => Try(Alerts, [Storage])
+	alerts! = |conn| SQLite.query(alert_sql).one!(conn, {}).map_err(|_| Storage)
 
 	policy! : SQLite.Connection => Try(Policy, [Storage])
 	policy! = |conn| SQLite.query("SELECT dot,duet,read_only,paused FROM relay_policy WHERE id=1").one!(conn, {}).map_err(|_| Storage)
@@ -38,7 +46,7 @@ Security :: [].{
 			"resume-dot" => ["UPDATE relay_policy SET dot=0"]
 			"suspend-duet" => ["UPDATE relay_policy SET duet=1"]
 			"resume-duet" => ["UPDATE relay_policy SET duet=0"]
-			"pause-webhooks" => ["UPDATE relay_policy SET paused=1"]
+			"pause-webhooks" => ["UPDATE relay_policy SET paused=1", "DELETE FROM subscriptions WHERE expires=0"]
 			"resume-webhooks" => ["UPDATE relay_policy SET paused=0"]
 			"read-only" => ["UPDATE relay_policy SET read_only=1"]
 			"read-write" => ["UPDATE relay_policy SET read_only=0"]
@@ -59,6 +67,14 @@ Security :: [].{
 		)
 	}
 }
+
+alert_sql =
+	\\SELECT (dot OR duet OR read_only OR paused) AS restricted,
+	\\ EXISTS(SELECT 1 FROM security_events WHERE action='verification-failed'
+	\\   AND created>unixepoch('now','-1 day')) AS failed_check,
+	\\ EXISTS(SELECT 1 FROM delivery_attempts WHERE status NOT GLOB '2[0-9][0-9]'
+	\\   AND created>unixepoch('now','-1 hour') LIMIT 1 OFFSET 2) AS failed_delivery
+	\\FROM relay_policy WHERE id=1
 
 record! : SQLite.Connection, Str, Str => Try({}, [Storage])
 record! = |conn, actor, action| {

@@ -40,3 +40,5 @@ Open `/security` from the signed-in console. Each change requires a CSRF token a
 Changes survive restarts. The owner can still sign in, disconnect an agent and reverse restrictions. Unsubscribe remains available during read-only mode and webhook pauses. Retention continues. Requests already in flight may finish. None of these settings revokes independent access to Google or other services.
 
 The page shows active restrictions and the last 20 security events in UTC. SQLite keeps timestamps, mailbox names and fixed actions for sign-ins, grant creation and removal, failed control verification and changes. Access to this history requires a browser login. Restrict volume access because the audit trail is local and mutable.
+
+Both mailbox consoles show a warning when restrictions are active, a control password check failed in the last 24 hours, or at least three delivery attempts failed in the last hour. These are local warnings on page load. No audit records go to another service.
