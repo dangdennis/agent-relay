@@ -3,6 +3,7 @@ import pf.Sqlite
 import rook.App
 import rook.Attr
 import rook.Body
+import rook.Codec
 import rook.Csp
 import rook.Csrf
 import rook.Duration
@@ -38,7 +39,6 @@ import Security
 import Registry
 import AgentsPage
 import Enrollment
-import rook.Codec
 import Journal
 import RegistrySchema
 import Audit
@@ -125,7 +125,7 @@ oauth = |origin, db, storage| OAuth.new({
 		{ scope: "mail:read", description: "Read your mailbox and history" },
 		{ scope: "mail:write", description: "Send, claim, reply and acknowledge as this mailbox" },
 	],
-	storage: storage,
+	storage,
 	throttle: SqliteAuth.throttle(db),
 })
 
@@ -271,12 +271,15 @@ consent_page! : Req, Web.Context, Logins.Login, Str => Answer
 consent_page! = |req, ctx, login, problem| match OAuth.consent!(ctx.agents, req) {
 	Err(Unavailable) => Err(Unavailable)
 	Err(Refused(reason)) => page(req, ctx, { title: "This agent cannot connect", status: 400 }, |_| [Html.p([], [Html.text(reason)])])
-	Ok(consent) => page(
-		req,
-		ctx,
-		{ title: "Connect ${consent.client_name()}?", status: if (problem.is_empty()) 200 else 422 },
-		|csrf| Views.approval(csrf, login.owner(), consent, problem),
-	)
+	Ok(consent) => {
+		pending = Enrollment.pending!(ctx.db, session_digest(req, ctx))?
+		page(
+			req,
+			ctx,
+			{ title: "Connect ${consent.client_name()}?", status: if (problem.is_empty()) 200 else 422 },
+			|csrf| Views.approval(csrf, login.owner(), consent, problem, pending),
+		)
+	}
 }
 
 answer! : Req, Web.Context, Logins.Login => Answer

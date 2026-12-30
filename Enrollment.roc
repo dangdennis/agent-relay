@@ -10,6 +10,9 @@ import sql.SQLite
 Enrollment :: [].{
 	Proof : { agent : Str, digest : Str, session : Str }
 
+	pending! : Sqlite.Db, Str => Try(List(Str), [Unavailable])
+	pending! = |db, session| SQLite.query("SELECT agent FROM agent_enrollments WHERE session=:session AND expires>unixepoch() ORDER BY agent").all!(SQLite.pool(db), { session: session }).map_err(|_| Unavailable)
+
 	check! : Sqlite.Db, Str, Str, Str => Try(Proof, [Invalid, Unavailable])
 	check! = |db, agent, raw, session| {
 		token = Token.parse(raw) ? |_| Invalid

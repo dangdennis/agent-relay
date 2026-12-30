@@ -125,7 +125,8 @@ def authorize(user, scopes=("mail:read", "mail:write"), *, browser="", agent="",
     assert 'value="deny"' in consent
     answer = dict(answer="approve", scope=scopes, _csrf=csrf(consent))
     if agent:
-        assert 'value="enroll"' in consent
+        if status == 200:
+            assert 'value="enroll"' in consent and f'value="{agent}"' in consent
         answer.update(answer="enroll", agent=agent, enrollment=enrollment)
     response, _ = http(
         target + ("&swap=1" if swap else ""), answer,

@@ -1,3 +1,4 @@
+import Audit
 import pf.Sqlite
 import sql.SQLite
 
@@ -53,6 +54,7 @@ Security :: [].{
 			conn = SQLite.within(tx)
 			current : [Some(Access), None]
 			current = SQLite.query(access_sql).optional!(conn, actor) ? |_| Storage
+			Audit.decision!(conn, actor.owner, "mcp", Authenticated)?
 			if current != None {
 				SQLite.query("UPDATE agents SET authenticated=coalesce(authenticated,unixepoch()),last_seen=unixepoch() WHERE id=:owner").execute!(conn, { owner: actor.owner }) ? |_| Storage
 			}
@@ -72,7 +74,7 @@ Security :: [].{
 	can_write! : Sqlite.Transaction, Grant => Try(Bool, [Storage])
 	can_write! = |tx, actor| {
 		active : I64
-		active = SQLite.query("SELECT count(*) FROM agent_grants WHERE ${live} AND status='active' AND read_only=0").one!(SQLite.within(tx), actor) ? |_| Storage
+		active = SQLite.query("SELECT count(*) FROM agent_grants WHERE ${live} AND status='active' AND read_only=0 AND instr(' '||scope||' ',' mail:write ')>0").one!(SQLite.within(tx), actor) ? |_| Storage
 		Ok(active == 1)
 	}
 

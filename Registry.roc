@@ -45,7 +45,6 @@ Registry :: [].{
 		if action == Register and !providers.contains(provider) {
 			return Err(Invalid("Choose a provider or Custom."))
 		}
-		token = Token.new!() ? |_| Storage
 		SQLite.transaction_with!(
 			db,
 			|_| Storage,
@@ -62,7 +61,7 @@ Registry :: [].{
 					(Register, None) => {
 						SQLite.query("INSERT INTO agents(id,name,provider,transport,status) VALUES(:id,:name,:provider,:transport,'testing')").execute!(conn, { id, name, provider, transport }) ? |_| Storage
 						capabilities!(conn, id, caps)?
-						routes!(conn, id, field("peer"), field("direction"))?
+						routes!(conn, operator.actor, id, field("peer"), field("direction"))?
 						"agent.registered"
 					}
 					(Register, _) => return Err(Invalid("That ID is already reserved."))
@@ -73,7 +72,7 @@ Registry :: [].{
 						"agent.updated"
 					}
 					(Routes, Some("active")) => {
-						routes!(conn, id, field("peer"), field("direction"))?
+						routes!(conn, operator.actor, id, field("peer"), field("direction"))?
 						"agent.permissions"
 					}
 					(Activate, Some("testing")) => {
@@ -82,6 +81,7 @@ Registry :: [].{
 						if updated == None {
 							return Err(Invalid("Verify delivery with the current connection first. Push also requires a live signed subscription."))
 						}
+						SQLite.query("DELETE FROM agent_probes WHERE agent=:id").execute!(conn, { id: id }) ? |_| Storage
 						"agent.activated"
 					}
 					(Suspend, Some("active")) => {
@@ -106,11 +106,15 @@ Registry :: [].{
 					_ => return Err(Invalid("The agent state has changed. Refresh and try again."))
 				}
 				enroll = action == Register or action == Rotate
-				if enroll {
+				secret = if enroll {
+					token = Token.new!() ? |_| Storage
 					SQLite.query("INSERT INTO agent_enrollments(agent,digest,session,expires) VALUES(:id,:digest,:session,unixepoch()+600)").execute!(conn, { id, digest: token.digest(), session: operator.session }) ? |_| Storage
+					token.to_str()
+				} else {
+					""
 				}
 				SQLite.query("INSERT INTO relay_events(actor_kind,actor,recipient,event_type,outcome) VALUES('owner',:actor,:id,:event,'allowed')").execute!(conn, { actor: operator.actor, id, event }) ? |_| Storage
-				Ok({ id, secret: if (enroll) token.to_str() else "" })
+				Ok({ id, secret })
 			},
 		)
 	}
@@ -134,8 +138,8 @@ capabilities! = |conn, id, caps| {
 	Ok({})
 }
 
-routes! : SQLite.Connection, Str, Str, Str => Try({}, Registry.Error)
-routes! = |conn, id, peer, direction| {
+routes! : SQLite.Connection, Str, Str, Str, Str => Try({}, Registry.Error)
+routes! = |conn, actor, id, peer, direction| {
 	if peer.is_empty() and direction == "none" {
 		return Ok({})
 	}
@@ -144,6 +148,7 @@ routes! = |conn, id, peer, direction| {
 	if active != 1 or peer == id or !["send", "receive", "both", "none"].contains(direction) {
 		return Err(Invalid("Choose a different active peer and a direction."))
 	}
+	SQLite.query("INSERT INTO relay_events(actor_kind,actor,recipient,event_type,operation,outcome,reason) VALUES('owner',:actor,:id,'route.configured',:peer,'allowed',:direction)").execute!(conn, { actor, id, peer, direction }) ? |_| Storage
 	SQLite.query("DELETE FROM agent_routes WHERE (sender=:id AND recipient=:peer) OR (sender=:peer AND recipient=:id)").execute!(conn, { id, peer }) ? |_| Storage
 	if direction == "send" or direction == "both" {
 		SQLite.query("INSERT INTO agent_routes VALUES(:id,:peer)").execute!(conn, { id, peer }) ? |_| Storage

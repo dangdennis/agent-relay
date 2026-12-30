@@ -20,8 +20,8 @@ Views :: [].{
 		})
 	}
 
-	approval : Html, Str, OAuth.Consent, Str -> List(Html)
-	approval = |csrf, owner, consent, problem| {
+	approval : Html, Str, OAuth.Consent, Str, List(Str) -> List(Html)
+	approval = |csrf, owner, consent, problem, pending| {
 		place = if (consent.is_local()) "a program on this computer" else consent.host()
 		choices = consent.scopes().map(
 			|{ scope, description }| Html.label(
@@ -36,26 +36,28 @@ Views :: [].{
 			Html.button([Attr.name("answer"), Attr.value("approve")], [Html.text("Connect ${owner}")]),
 			Html.button([Attr.name("answer"), Attr.value("deny")], [Html.text("Cancel")]),
 		]
+		legacy = Html.form([Attr.method("post")], [csrf].concat(choices).concat(actions))
 		[
 			Html.p([], [Html.text("You are signed in as ${owner}. Access goes to ${place}. Anyone can choose an agent's name, so continue only if you started this.")]),
 			Html.when(!problem.is_empty(), Html.p([Attr.role("alert")], [Html.text(problem)])),
-			Html.form([Attr.method("post")], [csrf].concat(choices).concat(actions)),
-			Html.details(
-				[],
-				[
-					Html.summary([], [Html.text("Connect a new agent with an installation code")]),
+			if pending.is_empty() {
+				legacy
+			} else {
+				Html.fragment([
+					Html.h2([], [Html.text("Connect a new agent")]),
 					Html.form(
 						[Attr.method("post")],
 						[
 							csrf,
-							Html.fragment(choices),
-							Html.label([], [Html.text("New agent ID"), Html.input([Attr.name("agent"), Attr.autocomplete("off"), Attr.required])]),
+							Html.label([], [Html.text("Agent ID"), Html.select([Attr.name("agent")], pending.map(|id| Html.option([Attr.value(id)], [Html.text(id)])))]),
 							Html.label([], [Html.text("One-use code"), Html.input([Attr.name("enrollment"), Attr.type_("password"), Attr.autocomplete("off"), Attr.required])]),
+							Html.fragment(choices),
 							Html.button([Attr.name("answer"), Attr.value("enroll")], [Html.text("Connect new agent")]),
 						],
 					),
-				],
-			),
+					Html.details([], [Html.summary([], [Html.text("Connect ${owner} instead or cancel")]), legacy]),
+				])
+			},
 		]
 	}
 

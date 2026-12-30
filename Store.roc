@@ -114,14 +114,14 @@ Store :: [].{
 	)
 
 	Error : [Storage, Refused(Str, Str)]
-	Mutation : [Send(Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
+	Mutation : [Send(Str, Str), Claim(Str), Reply(Str, Str, Str), Acknowledge(Str, Str)]
 
-	write! : Sqlite.Db, Vault, Security.Grant, Str, Str, Mutation => Try(JsonValue, Error)
-	write! = |db, vault, actor, dest, key, mutation| {
+	write! : Sqlite.Db, Vault, Security.Grant, Str, Mutation => Try(JsonValue, Error)
+	write! = |db, vault, actor, key, mutation| {
 		owner = actor.owner
 		# Preserve the serialized v1 fingerprint, including unused fields, across upgrades.
 		(op, recipient, body, id, lease) = match mutation {
-			Send(text) => ("send_message", dest, text, "", "")
+			Send(dest, text) => ("send_message", dest, text, "", "")
 			Claim(message) => ("claim_message", "", "", message, "")
 			Reply(message, token, text) => ("reply_message", "", text, message, token)
 			Acknowledge(message, token) => ("acknowledge_message", "", "", message, token)
@@ -142,31 +142,25 @@ Store :: [].{
 				if !Security.can_write!(tx, actor)? {
 					return Err(Refused("writes_disabled", "Mailbox write access disabled."))
 				}
-				match mutation {
-					Send(_) => allowed!(conn, owner, dest)?
-					Reply(_, _, _) => {
-						sender : [Some(Str), None]
-						sender = SQLite.query("SELECT sender FROM messages WHERE id=:id AND recipient=:owner").optional!(conn, { owner, id }) ? |_| Storage
-						match sender {
-							Some(original) => allowed!(conn, owner, original)?
-							None => return Err(Refused("lease", "Missing, expired or stale claim."))
-						}
-					}
-					_ => {}
-				}
 				saved : [Some({ fingerprint : Str, result : Str }), None]
 				saved = SQLite.query("SELECT fingerprint,result FROM receipts WHERE actor=:owner AND op=:op AND key=:key").optional!(conn, { owner, op, key }) ? |_| Storage
 				(result, replay) = match saved {
 					Some(row) if row.fingerprint == fingerprint => (row.result, True)
 					Some(_) => return Err(Refused("key_conflict", "Key already used with different input."))
 					None => {
-						created = apply!(tx, vault, owner, dest, fresh.to_str(), mutation)?
+						created = apply!(tx, vault, owner, fresh.to_str(), mutation)?
 						SQLite.query("INSERT INTO receipts(actor,op,key,fingerprint,result) VALUES(:owner,:op,:key,:fingerprint,:result)").execute!(conn, { owner, op, key, fingerprint, result: created }) ? |_| Storage
 						(created, False)
 					}
 				}
 				value = JsonValue.parse(result) ? |_| Storage
 				message = (value.get("id") ?? Null).as_str() ? |_| Storage
+				# A saved send or reply is still subject to its original route.
+				if replay and (op == "send_message" or op == "reply_message") {
+					target : Str
+					target = SQLite.query("SELECT recipient FROM messages WHERE id=:message AND sender=:owner").one!(conn, { message, owner }) ? |_| Storage
+					allowed!(conn, owner, target)?
+				}
 				Audit.mutation!(conn, owner, op, message, replay)?
 				Ok(value)
 			},
@@ -228,9 +222,9 @@ thread_sql =
 	\\FROM messages m WHERE thread=:thread AND (recipient=:owner OR sender=:owner)
 	\\ORDER BY rowid LIMIT 50
 
-apply! : Sqlite.Transaction, Vault, Str, Str, Str, Store.Mutation => Try(Str, Store.Error)
-apply! = |tx, vault, owner, dest, fresh, mutation| match mutation {
-	Send(body) => insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread: fresh, parent: "" }, body)
+apply! : Sqlite.Transaction, Vault, Str, Str, Store.Mutation => Try(Str, Store.Error)
+apply! = |tx, vault, owner, fresh, mutation| match mutation {
+	Send(dest, body) => insert!(tx, vault, { sender: owner, recipient: dest, id: fresh, thread: fresh, parent: "" }, body)
 	Claim(id) => {
 		acquired : [Some(Str), None]
 		acquired = SQLite.query(claim_sql).optional!(SQLite.within(tx), { owner, id, lease: fresh }) ? |_| Storage
@@ -265,7 +259,7 @@ complete! = |tx, owner, id, lease| {
 	completed = SQLite.query(complete_sql).optional!(SQLite.within(tx), { owner, id, lease }) ? |_| Storage
 	match completed {
 		None => Err(Refused("lease", "Missing, expired or stale claim."))
-		Some(thread) => Ok(thread)
+		Some(parent) => Ok(parent)
 	}
 }
 
@@ -279,6 +273,7 @@ insert! : Sqlite.Transaction, Vault, Vault.Envelope, Str => Try(Str, Store.Error
 insert! = |tx, vault, envelope, body| {
 	{ id, thread, parent, sender, recipient } = envelope
 	conn = SQLite.within(tx)
+	allowed!(conn, sender, recipient)?
 	limited : I64
 	limited = SQLite.query(budget_sql).one!(conn, { thread, sender, root: if (parent.is_empty()) 1.I64 else 0.I64 }) ? |_| Storage
 	if limited != 0 {
