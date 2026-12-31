@@ -4,6 +4,7 @@ import Views
 import rook.Attr
 import rook.Html
 import rook.Htmx
+import rook.Origin
 import rook.Req
 import rook.Res
 import rook.Uri
@@ -31,8 +32,8 @@ Dashboard :: [].{
 		]
 	}
 
-	page : Req, Activity.Page, Str -> Res
-	page = |req, data, owner| {
+	page : Req, Origin, Activity.Page, Str -> Res
+	page = |req, origin, data, owner| {
 		f = data.filters
 		if req.is_htmx() and Htmx.request_target(req) == Ok("results") {
 			return Html.response(results(data))
@@ -40,6 +41,7 @@ Dashboard :: [].{
 		area = if (f.kind == "problems") "/manage?kind=problems" else "/manage"
 		Views.console(
 			req,
+			origin,
 			area,
 			owner,
 			"Relay activity",

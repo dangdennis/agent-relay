@@ -931,20 +931,51 @@ def wait_for_deferred_job(db):
     assert db.execute("SELECT count(*) FROM delivery_attempts").fetchone() == (0,)
 
 
+def check_branding(page):
+    head = page.split("</head>")[0]
+    assert 'rel="icon" href="/favicon.svg" type="image/svg+xml"' in head
+    assert 'rel="apple-touch-icon" href="/apple-touch-icon.png"' in head
+    assert 'property="og:title" content="Agent Relay"' in head
+    assert f'property="og:url" content="{base}/"' in head
+    assert f'property="og:image" content="{base}/relay-og.png"' in head
+    assert 'property="og:image:width" content="1200"' in head
+    assert 'property="og:image:height" content="630"' in head
+    assert 'name="twitter:card" content="summary_large_image"' in head
+    assert f'name="twitter:image" content="{base}/relay-og.png"' in head
+
+
 def check_assets():
     css = http("/relay.css")[0]
     assert "@font-face" in css and "https://" not in css
-    assert "<svg" in http("/relay.svg")[0]
+    check_branding(http("/account/login")[0])
+    favicon = http("/favicon.svg")[0]
+    assert http("/relay.svg")[0] == favicon
+    assert "(prefers-color-scheme: light)" in favicon and "currentColor" not in favicon
     script, headers = http_response("/htmx-2.0.11.min.js")
     assert headers["Content-Type"].startswith("text/javascript")
     assert "immutable" in headers["Cache-Control"]
     assert hashlib.sha256(script.encode()).hexdigest() == "d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717"
-    for font in ("geist", "geist-mono"):
+    assets = {
+        "geist.woff2": "font/woff2",
+        "geist-mono.woff2": "font/woff2",
+        "favicon.svg": "image/svg+xml",
+        "relay-light.svg": "image/svg+xml",
+        "relay-dark.svg": "image/svg+xml",
+        "apple-touch-icon.png": "image/png",
+        "favicon.ico": "image/x-icon",
+        "relay-og.png": "image/png",
+    }
+    for name, mime in assets.items():
         with closing(HTTPConnection("127.0.0.1", port, timeout=10)) as client:
-            client.request("GET", f"/{font}.woff2")
+            client.request("GET", f"/{name}")
             response = client.getresponse()
-            assert response.status == 200 and response.getheader("Content-Type") == "font/woff2"
-            assert response.read() == Path(f"assets/{font}.woff2").read_bytes()
+            assert response.status == 200 and response.getheader("Content-Type") == mime
+            data = response.read()
+            assert data == Path("assets", name).read_bytes()
+            if mime == "image/png":
+                assert data.startswith(b"\x89PNG\r\n\x1a\n")
+                size = (int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big"))
+                assert size == ((1200, 630) if name == "relay-og.png" else (180, 180))
 
 
 HX = {"HX-Request": "true", "HX-Boosted": "true"}
@@ -960,6 +991,7 @@ def check_fragments(cookie, elevated, detail):
         assert not body and headers["HX-Redirect"] == "/manage"
 
     page, headers = http_response("/manage", cookie=elevated)
+    check_branding(page)
     assert 'src="/htmx-2.0.11.min.js"' in page and 'hx-history="false"' in page
     assert 'hx-trigger="relay-update"' in page and 'hx-target="#results"' in page
     csp = headers["Content-Security-Policy"]
@@ -970,6 +1002,7 @@ def check_fragments(cookie, elevated, detail):
     path = "/manage?kind=sent&window=week&q=message"
     nav, _ = http_response(path, headers=HX, cookie=elevated)
     assert "<title>" in nav and "<main" in nav and "<script" not in nav and "<html" not in nav
+    assert "og:image" not in nav and 'rel="icon"' not in nav
     assert 'hx-boost="true"' in nav and "message.received" not in nav
     live, headers = http_response(path, headers=LIVE, cookie=elevated)
     assert "no-store" in headers["Cache-Control"]

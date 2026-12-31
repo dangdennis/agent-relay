@@ -32,6 +32,12 @@ Web.roc embeds [assets](../assets) at compile time. Rebuild after edits. Keep th
 
 The Latin variable fonts are the normal weight-axis WOFF2 files from `@fontsource-variable/geist` and `@fontsource-variable/geist-mono` 6.0.2. Keep [the SIL Open Font License](../assets/OFL.txt) with the binaries and runtime image. No Node build or external font service is required.
 
+### Icons and link previews
+
+The [tab icon](../assets/favicon.svg) switches colors inside the SVG. Some browsers ignore media queries on icon links. Give the mark its own contrasting surface in both themes. Keep the fixed [light](../assets/relay-light.svg) and [dark](../assets/relay-dark.svg) exports in sync. The dark export supplies the 16, 32 and 48 pixel ICO and the opaque 180 pixel Apple touch icon.
+
+Edit the [card source](../design/social-card.html) and capture a 1200 × 630 PNG at 1× after the bundled Geist font loads. Save it as [relay-og.png](../assets/relay-og.png). All pages share the same public preview. Build absolute URLs from the configured origin and keep private data out of preview tags.
+
 ### HTMX in the management console
 
 The full management page loads HTMX and the activity script from the relay. Rook’s `Htmx.boost` enhances links and forms using their existing URLs and CSRF fields. `Views.console` returns the title and body for HTMX navigation. The dashboard separately handles `HX-Target: results` for live refresh. These headers only select the response format. All three responses pass the same owner checks and use `no-store`. The login, OAuth consent, mailbox, unlock and security pages use standard navigation.
