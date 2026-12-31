@@ -87,8 +87,7 @@ def csrf(body):
 sessions = {}
 
 
-def authorize(user, scopes=("mail:read", "mail:write"), *, browser="", agent="", enrollment="",
-              status=200, swap=False, exchange=True):
+def authorization_request():
     callback = "https://agent.example/callback"
     cid = json.loads(
         http(
@@ -97,17 +96,6 @@ def authorize(user, scopes=("mail:read", "mail:write"), *, browser="", agent="",
             status=(201,),
         )[0]
     )["client_id"]
-    cookie = browser
-    if not browser:
-        login, cookie = http("/login")
-        _, cookie = http(
-            "/login",
-            dict(username=user, password=env[user.upper() + "_PASSWORD"], _csrf=csrf(login)),
-            form=True,
-            cookie=cookie,
-            status=(302, 303),
-        )
-        sessions[user] = cookie
     verifier = secrets.token_urlsafe(48)
     challenge = (
         base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -123,6 +111,23 @@ def authorize(user, scopes=("mail:read", "mail:write"), *, browser="", agent="",
             state="test",
         )
     )
+    return target, cid, callback, verifier
+
+
+def authorize(user, scopes=("mail:read", "mail:write"), *, browser="", agent="", enrollment="",
+              status=200, swap=False, exchange=True):
+    target, cid, callback, verifier = authorization_request()
+    cookie = browser
+    if not browser:
+        login, cookie = http("/login")
+        _, cookie = http(
+            "/login",
+            dict(username=user, password=env[user.upper() + "_PASSWORD"], _csrf=csrf(login)),
+            form=True,
+            cookie=cookie,
+            status=(302, 303),
+        )
+        sessions[user] = cookie
     consent, current = http(target, cookie=cookie)
     assert f"You are signed in as {user}." in consent
     assert "Access goes to agent.example." in consent

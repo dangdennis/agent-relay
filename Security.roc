@@ -1,3 +1,4 @@
+import Identity
 import Audit
 import pf.Sqlite
 import sql.SQLite
@@ -84,8 +85,12 @@ Security :: [].{
 	denied! : Sqlite.Db, Str => Try({}, [Storage])
 	denied! = |db, actor| record!(SQLite.pool(db), actor, "verification-failed")
 
-	change! : Sqlite.Db, Str, Str => Try([PolicyChanged, SessionsRevoked], [Invalid, Storage])
-	change! = |db, actor, action| {
+	change! : Sqlite.Db, Identity.Operator, Str => Try([PolicyChanged, SessionsRevoked], [Invalid, Storage, Denied])
+	change! = |db, operator, action| {
+		actor = operator.actor
+		if Identity.human(actor) and !["pause-webhooks", "resume-webhooks", "read-only", "read-write", "revoke-all"].contains(action) {
+			return Err(Invalid)
+		}
 		statements = match action {
 			"suspend-dot" => ["UPDATE relay_policy SET dot=1"]
 			"resume-dot" => ["UPDATE relay_policy SET dot=0"]
@@ -103,6 +108,11 @@ Security :: [].{
 			db,
 			|_| Storage,
 			|tx| {
+				match Identity.require!(SQLite.within(tx), operator, !["pause-webhooks", "read-only"].contains(action)) {
+					Ok(_) => {}
+					Err(Denied) => return Err(Denied)
+					Err(Unavailable) => return Err(Storage)
+				}
 				for query in statements {
 					tx.execute!({ query, params: {} }) ? |_| Storage
 				}

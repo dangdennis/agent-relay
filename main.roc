@@ -41,12 +41,16 @@ program = Serve.program({
 		port = Settings.port!("ROOK_PORT", 8000) ? |InvalidSetting(message)| Fail(message)
 		url = if (local) "http://127.0.0.1:${port.to_str()}" else Env.var_str!("PUBLIC_BASE_URL") ?? ""
 		origin = Origin.parse(url) ? |_| Fail("invalid PUBLIC_BASE_URL")
-		dot = Env.var_str!("DOT_PASSWORD") ? |_| Fail("missing Dot mailbox password")
-		duet = Env.var_str!("DUET_PASSWORD") ? |_| Fail("missing Duet mailbox password")
-		if dot == duet or dot.count_utf8_bytes() < 20 or duet.count_utf8_bytes() < 20 {
-			return Err(Fail("set independent mailbox passwords of at least 20 bytes"))
+		dot = Env.var_str!("DOT_PASSWORD") ?? ""
+		duet = Env.var_str!("DUET_PASSWORD") ?? ""
+		users = if dot.is_empty() and duet.is_empty() {
+			[]
+		} else {
+			if dot == duet or dot.count_utf8_bytes() < 20 or duet.count_utf8_bytes() < 20 {
+				return Err(Fail("set independent mailbox passwords of at least 20 bytes"))
+			}
+			[{ name: "dot", password: Password.new(dot) }, { name: "duet", password: Password.new(duet) }]
 		}
-		users = [{ name: "dot", password: Password.new(dot) }, { name: "duet", password: Password.new(duet) }]
 		file = if (local) (Env.var_str!("RELAY_DB") ?? "relay.sqlite3") else "/data/relay.sqlite3"
 		encryption_key = Env.var_str!("WEBHOOK_ENCRYPTION_KEY") ? |_| Fail("missing callback encryption key")
 		callback = Webhook.new({ encryption_key: encryption_key }) ? |_| Fail("invalid callback encryption key")

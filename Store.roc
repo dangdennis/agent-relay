@@ -1,3 +1,4 @@
+import Identity
 import Vault
 import Audit
 import Security
@@ -93,12 +94,18 @@ Store :: [].{
 
 	Inspection : { message : Message, delivery : Str, policy : Str }
 
-	inspect! : Sqlite.Db, Vault, Str, Str, Str => Try([Some(Inspection), None], [Storage])
-	inspect! = |db, vault, owner, id, trace| SQLite.transaction_with!(
+	inspect! : Sqlite.Db, Vault, Identity.Operator, Str, Str => Try([Some(Inspection), None], [Storage, Denied])
+	inspect! = |db, vault, operator, id, trace| SQLite.transaction_with!(
 		db,
 		|_| Storage,
 		|tx| {
 			conn = SQLite.within(tx)
+			owner = operator.actor
+			match Identity.require!(conn, operator, True) {
+				Ok(_) => {}
+				Err(Denied) => return Err(Denied)
+				Err(Unavailable) => return Err(Storage)
+			}
 			rows : List(Message)
 			rows = SQLite.query(inspect_sql).all!(conn, { id, trace }) ? |_| Storage
 			match decrypt!(vault, rows)?.first() {

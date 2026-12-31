@@ -106,7 +106,7 @@ main.auth>form:not(.quiet),main.unlock>form:not(.quiet){margin:24px 0 0;padding:
 .directory-title p{max-width:510px}
 .directory-title .primary{flex:none}
 .agents li{padding:0}
-.agents a{display:flex;align-items:center;gap:14px;padding:18px 22px 10px;text-decoration:none}
+.agents a,.agents .agent-card{display:flex;align-items:center;gap:14px;padding:18px 22px 10px;text-decoration:none}
 .agents li:hover{background:var(--canvas);border-radius:12px}
 .agents .avatar{height:34px;width:34px}
 .agents .badge{margin-left:auto}
@@ -140,7 +140,7 @@ dd{font-weight:500;min-width:0}
   .directory-title .primary{margin-top:16px}
   .agent-meta{display:grid;gap:4px;padding:0 16px 16px}
   .agent-meta small:last-child{margin-left:0}
-  .agents a{padding:15px 16px;gap:10px}
+  .agents a,.agents .agent-card{padding:15px 16px;gap:10px}
   .agents .avatar{width:26px;height:26px}
   main:not(.dashboard)>form:not(.quiet),li,dl{padding:16px}
   main.auth,main.unlock{padding:24px}
@@ -149,3 +149,12 @@ dd{font-weight:500;min-width:0}
   .connections button{margin:0}
 }
 @media(max-width:360px){.mast nav a{font-size:12px}.agents .icon{display:none}}
+
+.auth-switch{display:block;text-align:center;margin-top:20px;font-size:13px}
+.auth form p,.auth details{margin-block:14px}
+main.auth:has(.codes){width:min(calc(100% - 32px),640px);margin-block:30px}
+.codes code{user-select:all;color:var(--ink)}
+.codes,.agents:not(:empty){margin-bottom:18px}
+form[aria-busy=true] button{opacity:.6;pointer-events:none}
+.settings form h2{margin-top:0}
+.settings form p{margin-bottom:16px}

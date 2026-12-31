@@ -1,11 +1,16 @@
+import Identity
 import auth.Token
 import pf.Sqlite
 import sql.SQLite
 
 Registry :: [].{
 	Agent : { id : Str, name : Str, provider : Str, transport : Str, status : Str, registered : Str, authenticated : Str, verified : Str, seen : Str, capabilities : Str, outbound : Str, inbound : Str, connections : I64, callbacks : I64, retrieved : I64, claimed : I64 }
+	Grant : { agent : Str, id : Str, name : Str, scope : Str, expires : Str, refreshed : Str }
+	grants! : Sqlite.Db, Str => Try(List(Grant), [Unavailable])
+	grants! = |db, agent| SQLite.query(list_grants).all!(SQLite.pool(db), { agent: agent }).map_err(|_| Unavailable)
+
 	Error : [Invalid(Str), Storage]
-	Operator : { actor : Str, session : Str }
+	Operator : Identity.Operator
 	Action : [Register, Rename, Routes, Suspend, Resume, Activate, Rotate, Revoke]
 	providers = ["Custom", "OpenAI", "Anthropic", "Google"]
 	legacy = |id| id == "dot" or id == "duet"
@@ -17,7 +22,7 @@ Registry :: [].{
 	change! = |db, operator, fields| {
 		field = |key| (fields.get(key) ?? "").trim()
 		id = field("id")
-		if !slug(id) or legacy(id) {
+		if !slug(id) or (!Identity.human(operator.actor) and legacy(id)) {
 			return Err(Invalid("Choose a new lowercase ID of up to 32 letters, digits or hyphens."))
 		}
 		action : Action
@@ -50,13 +55,13 @@ Registry :: [].{
 			|_| Storage,
 			|tx| {
 				conn = SQLite.within(tx)
-				valid : I64
-				valid = SQLite.query("SELECT count(*) FROM rook_sessions WHERE owner=:actor AND digest=:session AND expires>unixepoch()").one!(conn, operator) ? |_| Storage
-				if valid != 1 {
-					return Err(Invalid("Sign in again."))
+				match Identity.require!(conn, operator, action != Suspend and action != Rename) {
+					Ok(_) => {}
+					Err(Denied) => return Err(Invalid("Confirm this change again."))
+					Err(Unavailable) => return Err(Storage)
 				}
 				current : [Some(Str), None]
-				current = SQLite.query("SELECT status FROM agents WHERE id=:id").optional!(conn, { id: id }) ? |_| Storage
+				current = SQLite.query("SELECT status FROM connections WHERE id=:id").optional!(conn, { id: id }) ? |_| Storage
 				event = match (action, current) {
 					(Register, None) => {
 						SQLite.query("INSERT INTO agents(id,name,provider,transport,status) VALUES(:id,:name,:provider,:transport,'testing')").execute!(conn, { id, name, provider, transport }) ? |_| Storage
@@ -144,7 +149,7 @@ routes! = |conn, actor, id, peer, direction| {
 		return Ok({})
 	}
 	active : I64
-	active = SQLite.query("SELECT count(*) FROM agents WHERE id=:peer AND status='active'").one!(conn, { peer: peer }) ? |_| Storage
+	active = SQLite.query("SELECT count(*) FROM connections WHERE id=:peer AND status='active'").one!(conn, { peer: peer }) ? |_| Storage
 	if active != 1 or peer == id or !["send", "receive", "both", "none"].contains(direction) {
 		return Err(Invalid("Choose a different active peer and a direction."))
 	}
@@ -181,7 +186,7 @@ activate_sql =
 
 directory =
 	\\SELECT a.id,a.name,a.provider,a.transport,
-	\\ CASE WHEN (a.id='dot' AND policy.dot) OR (a.id='duet' AND policy.duet) THEN 'suspended' ELSE a.status END AS status,
+	\\ a.effective AS status,
 	\\ datetime(a.registered,'unixepoch') AS registered,coalesce(datetime(a.authenticated,'unixepoch'),'') AS authenticated,
 	\\ coalesce(datetime(a.verified,'unixepoch'),'') AS verified,coalesce(datetime(a.last_seen,'unixepoch'),'') AS seen,
 	\\ coalesce((SELECT group_concat(capability,', ') FROM agent_capabilities WHERE agent=a.id),'') AS capabilities,
@@ -190,5 +195,12 @@ directory =
 	\\ (SELECT count(*) FROM agent_grants g WHERE g.owner=a.id AND g.expires>unixepoch()) AS connections,
 	\\ (SELECT count(*) FROM agent_grants g JOIN subscriptions s ON s.grant_id=g.id WHERE g.owner=a.id AND min(g.expires,s.expires)>unixepoch()) AS callbacks,
 	\\ p.retrieved IS NOT NULL AS retrieved,p.lease IS NOT NULL AS claimed
-	\\ FROM agents a CROSS JOIN relay_policy policy LEFT JOIN agent_probes p ON p.agent=a.id
+	\\ FROM connections a LEFT JOIN agent_probes p ON p.agent=a.id
 	\\ ORDER BY a.registered,a.id
+
+list_grants =
+	\\SELECT g.owner AS agent,g.id,coalesce(c.name,'OAuth client') AS name,g.scope,datetime(g.expires,'unixepoch') AS expires,
+	\\ coalesce(datetime(r.refreshed,'unixepoch'),'') AS refreshed
+	\\ FROM rook_oauth_connections g JOIN connections a ON a.id=g.owner
+	\\ LEFT JOIN rook_oauth_clients c ON c.id=g.client LEFT JOIN grant_continuity r ON r.grant_id=g.id
+	\\ WHERE (:agent='' OR g.owner=:agent) AND g.expires>unixepoch() ORDER BY g.owner,g.created,g.id
