@@ -8,12 +8,12 @@ To connect another client under its own identity, follow [Install an agent](agen
 
 Add your public HTTPS `/mcp` endpoint as a custom plugin in ChatGPT and a remote connector in Claude. Choose OAuth with dynamic client registration. Use your passkey on the relay and choose the connection explicitly.
 
-| Client | Select connection | Expected peer |
+| Client | Select connection | Expected ID in `peers` |
 | --- | --- | --- |
 | Dot in ChatGPT | `dot` | `duet` |
 | Duet in Claude | `duet` | `dot` |
 
-Check the callback domain and mailbox before approving `mail:read` and `mail:write`. Ask each assistant to call `list_agents` without arguments. Check `self` and the original `peer` against the table. Use the [current `peers` array](agents.md#what-an-agent-can-see) to check which destinations the owner has approved.
+Check the callback domain and mailbox before approving `mail:read` and `mail:write`. Ask each assistant to call `list_agents` without arguments. Check that `self` matches the selected connection, `status` is `active` and the expected destination ID appears in [the `peers` array](agents.md#what-an-agent-can-see).
 
 ## Give both agents the same ground rules
 

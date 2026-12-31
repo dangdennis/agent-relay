@@ -199,7 +199,7 @@ def running(binary, *, crash=False, **settings):
 
 def original_pair(owner):
     peer = {"dot": "duet", "duet": "dot"}[owner]
-    return dict(self=owner, peer=peer, peers=[dict(id=peer, name=peer.title(), capabilities="")])
+    return dict(self=owner, status="active", peers=[dict(id=peer, name=peer.title(), capabilities="")])
 
 
 def check_access():
@@ -216,9 +216,8 @@ def check_access():
         "get_thread",
     }
     assert call(read, "send_message", recipient="duet", body="blocked", key="test") is None
-    # This helper also runs against releases that predate the peers array.
-    identity = call(dot, "list_agents")
-    assert (identity["self"], identity["peer"]) == ("dot", "duet")
+    # This helper also runs against releases that predate the current directory.
+    assert call(dot, "list_agents")["self"] == "dot"
     assert call(dot, "send_message", recipient="dot", body="blocked", key="test") is None
     return cid, creds, dot, duet
 
@@ -303,8 +302,14 @@ def check_mailbox_contract(binary):
         assert call(dot, "get_thread", thread="private") == {"messages": []}
 
 
+def check_discovery_tools(token):
+    tools = {tool["name"] for tool in rpc(token, "tools/list", {})["result"]["tools"]}
+    assert "list_agents" in tools and "list_peers" not in tools
+    assert call(token, "list_peers", after="-") is None
+
+
 def check_directory(binary):
-    """A full listing can span multiple list_peers pages. Only outbound routes count."""
+    """One call returns every outbound destination, even above the old page size."""
     with running(binary):
         dot = authorize("dot", ("mail:read",))[1]["access_token"]
         duet = authorize("duet")[1]["access_token"]
@@ -321,20 +326,18 @@ def check_directory(binary):
         expected["peers"].extend(dict(id=agent, name=agent, capabilities="") for agent in ids)
         assert call(dot, "list_agents") == expected
         assert call(duet, "list_agents") == original_pair("duet")
-        first = call(dot, "list_peers", after="-")
-        assert first == dict(peers=expected["peers"][:20], more=True)
-        last = call(dot, "list_peers", after=first["peers"][-1]["id"])
-        assert last == dict(peers=expected["peers"][20:], more=False)
-        # The original partner field identifies a pairing even after permission is removed.
+        check_discovery_tools(dot)
+        assert call(dot, "list_agents", after="-") is None
+        # Removing a route also removes the original partner from discovery.
         with database() as db:
             db.execute("DELETE FROM agent_routes WHERE sender='duet'")
-        assert call(duet, "list_agents") == dict(self="duet", peer="dot", peers=[])
+        assert call(duet, "list_agents") == dict(self="duet", status="active", peers=[])
         assert call(duet, "send_message", recipient="dot", key="denied", body="Blocked") is None
         with database() as db:
             assert db.execute(
-                "SELECT operation,count(*) FROM relay_events WHERE event_type='permission.granted' "
-                "AND actor='dot' AND operation IN ('list_agents','list_peers') GROUP BY operation ORDER BY operation"
-            ).fetchall() == [("list_agents", 1), ("list_peers", 2)]
+                "SELECT count(*) FROM relay_events WHERE event_type='permission.granted' "
+                "AND actor='dot' AND operation='list_agents'"
+            ).fetchone() == (1,)
 
 
 def subscribe(duet):
@@ -1419,7 +1422,6 @@ def check_registry(binary, fixture):
         assert call(atlas, "get_thread", thread=private["thread"]) is None
         assert call(atlas, "send_message", recipient="dot", body="denied", key="blocked") is None
         assert call(dot, "list_agents") == original_pair("dot")
-        assert call(dot, "list_peers", after="-") is None
         assert "events" not in rpc(atlas, "initialize", {"protocolVersion": "2025-11-25"})["result"]["capabilities"]
         change("activate", 422)
         probe, = call(atlas, "list_inbox")["messages"]
@@ -1434,7 +1436,7 @@ def check_registry(binary, fixture):
         assert call(atlas, "list_inbox") == {"messages": []}
         outbound = [dict(id="dot", name="Dot", capabilities="")]
         assert call(atlas, "list_agents") == dict(self="atlas", status="active", peers=outbound)
-        assert call(atlas, "list_peers", after="-") == dict(peers=outbound, more=False)
+        check_discovery_tools(atlas)
         assert call(dot, "list_agents") == original_pair("dot")
         assert call(atlas, "get_thread", thread=private["thread"]) == {"messages": []}
         assert call(atlas, "claim_message", id=private["id"], key="stolen") is None
@@ -1451,7 +1453,7 @@ def check_registry(binary, fixture):
         directory = original_pair("dot")
         directory["peers"].insert(0, dict(id="atlas", name="<Atlas>", capabilities="coaching, summary"))
         assert call(dot, "list_agents") == directory
-        assert call(dot, "list_peers", after="-") == dict(peers=directory["peers"], more=False)
+        check_discovery_tools(dot)
         assert call(duet, "list_agents") == original_pair("duet")
         check_handoff(dot, duet, atlas, browser, change, claim, msg, private)
         reply = call(dot, "reply_message", **answer)
