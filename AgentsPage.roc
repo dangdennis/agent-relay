@@ -6,42 +6,45 @@ import Views
 
 AgentsPage :: [].{
 	card : Registry.Agent, Bool -> Html
-	card = |a, active| Html.li(
-		[],
-		[
-			Html.element(
-				if (active) "a" else "div",
-				[Attr.class("agent-card"), Attr.when(active, Attr.href("/manage/agents?id=${a.id}"))],
-				[
-					Views.avatar(a.id),
-					Html.div(
-						[Attr.class("identity")],
-						[
-							Html.strong([], [t(a.name)]),
-							Html.code([], [t(a.id)]),
-						],
-					),
-					Html.span([Attr.class("badge ${a.status}")], [t(a.status)]),
-					Views.icon(Chevron),
-				],
-			),
-			Html.div(
-				[Attr.class("agent-meta")],
-				[
-					Html.span([], [t("${a.provider} · MCP / ${a.transport}")]),
-					small("Live grants ${a.connections.to_str()} · Callbacks ${a.callbacks.to_str()}"),
-					small("Last use ${if (a.seen.is_empty()) "never" else a.seen}"),
-				],
-			),
-		],
-	)
+	card = |a, linked| {
+		delivery = if (a.transport == "push") "Push" else "Polling"
+		last = if (a.seen.is_empty()) "No activity yet" else "Last used ${a.seen} UTC"
+		Html.li(
+			[],
+			[
+				Html.element(
+					if (linked) "a" else "div",
+					[Attr.class("agent-card"), Attr.when(linked, Attr.href("/manage/agents?id=${a.id}"))],
+					[
+						Views.avatar(a.id),
+						Html.div(
+							[Attr.class("identity")],
+							[
+								Html.strong([], [t(a.name)]),
+								Html.small([], [t("${a.provider} · ${delivery}")]),
+							],
+						),
+						Html.div(
+							[Attr.class("agent-meta")],
+							[
+								Html.small([], [t("Mailbox "), Html.code([], [t(a.id)])]),
+								small(last),
+							],
+						),
+						Html.span([Attr.class("badge ${a.status}")], [t(a.status)]),
+						Html.when(linked, Views.icon(Chevron)),
+					],
+				),
+			],
+		)
+	}
 
 	index : List(Registry.Agent) -> List(Html)
 	index = |agents| [
 		Html.div(
 			[Attr.class("directory-title")],
 			[
-				p("Manage access, connections and delivery. Last use shows the latest authenticated request in UTC."),
+				p("Each agent has its own inbox and permissions."),
 				Html.a([Attr.class("primary"), Attr.href("/manage/agents?install=1")], [Views.icon(Plus), t("Install agent")]),
 			],
 		),
@@ -81,8 +84,8 @@ AgentsPage :: [].{
 	detail = |csrf, agents, a, origin, secret, personal, grants| {
 		basic = [
 			back("/manage/agents", "All agents"),
-			Html.ul([Attr.class("agents")], [card(a, True)]),
-			facts([("Registered", a.registered), ("First authentication", a.authenticated), ("Delivery verified", a.verified), ("Declared capabilities", a.capabilities), ("Can send to", a.outbound), ("Can receive from", a.inbound)]),
+			Html.ul([Attr.class("agents")], [card(a, False)]),
+			facts([("Active grants", a.connections.to_str()), ("Live callbacks", a.callbacks.to_str()), ("Registered", a.registered), ("First authentication", a.authenticated), ("Delivery verified", a.verified), ("Declared capabilities", a.capabilities), ("Can send to", a.outbound), ("Can receive from", a.inbound)]),
 			small("UTC · Permissions apply on active routes. Capabilities describe skills and grant no access."),
 		]
 		if !personal and Registry.legacy(a.id) {
@@ -99,8 +102,8 @@ AgentsPage :: [].{
 				Html.when(a.status == "active", panel("Change permissions", form(csrf, a.id, permissions(agents, a.id).append(button("routes", "Update this route"))))),
 			]
 		}
-		clients = grants.map(|g| Html.form([Attr.action("/account/change"), Attr.method("post")], [csrf, Html.input([Attr.type_("hidden"), Attr.name("target"), Attr.value(g.id)]), Html.input([Attr.type_("hidden"), Attr.name("agent"), Attr.value(a.id)]), Html.strong([], [t(g.name)]), p("Scopes · ${g.scope} · Expires ${g.expires} UTC"), Html.when(!g.refreshed.is_empty(), p("Last refresh ${g.refreshed} UTC")), button("disconnect", "Disconnect this grant")]))
-		basic.concat(setup).concat(clients).concat([
+		clients = grants.map(|g| Html.form([Attr.action("/account/change"), Attr.method("post")], [csrf, Html.input([Attr.type_("hidden"), Attr.name("target"), Attr.value(g.id)]), Html.input([Attr.type_("hidden"), Attr.name("agent"), Attr.value(a.id)]), Html.strong([], [t(g.name)]), p("Scopes · ${g.scope} · Expires ${g.expires} UTC"), Html.when(!g.refreshed.is_empty(), p("Last refresh ${g.refreshed} UTC")), button("disconnect", "Disconnect app")]))
+		basic.concat(setup).append(Html.when(!clients.is_empty(), h("Connected apps"))).concat(clients).concat([
 			panel("Agent instructions after activation", template(a.id)),
 			h("Settings"),
 			panel("Edit profile", form(csrf, a.id, profile(a.name, a.capabilities).append(button("profile", "Save profile")))),

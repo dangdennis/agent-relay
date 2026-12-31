@@ -70,11 +70,26 @@ async function exercise(page) {
   assert.equal(await post("/account/change", { action: "switch", saved: "yes" }), 403);
   await page.check("[name=saved]");
   await click("Confirm and switch");
-  await page.getByText("Manage agents", { exact: true }).waitFor();
+  const install = page.getByRole("link", { name: "Install agent" });
+  await install.waitFor();
+  assert.equal(await page.locator("nav a[aria-current=page]").innerText(), "My agents");
+  assert.equal(await page.locator(".agents a").count(), 2);
+  assert.equal(await page.locator("nav").getByText("Agents", { exact: true }).count(), 0);
+  assert.doesNotMatch(await page.locator("main").innerText(), /Migration checks|switching|recovery codes/i);
+  await page.getByRole("link", { name: "My account" }).click();
+  await wait("My account");
+  await button("Add passkey").waitFor();
+  await button("Replace recovery codes").waitFor();
+  assert.equal(await button("Remove passkey").count(), 0);
+  await page.getByRole("link", { name: "My agents" }).click();
+  await install.waitFor();
   await page.setViewportSize({ width: 375, height: 810 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-  await page.goto(origin + "/manage/agents?id=dot");
+  await page.locator(".agents a[href*=dot]").click();
   await wait("Dot");
+  await wait("Connected apps");
+  await button("Disconnect app").waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await click("Suspend agent");
   await click("Resume agent");
   await button("Suspend agent").waitFor();
@@ -110,7 +125,11 @@ async function exercise(page) {
   assert.equal(replacements.length, 4);
   assert.ok(replacements.every(code => !codes.includes(code)));
   await login();
+  await page.getByRole("link", { name: "My account" }).click();
+  await wait("My account");
   assert.equal(await post("/account/begin", { _kind: "recover", code: codes[0] }), 403);
+  await click("Sign out");
+  await button("Sign in with passkey").waitFor();
 }
 
 (async () => {

@@ -16,7 +16,7 @@ Open `/account` on your relay to [set up a passkey](docs/identity-migration.md).
 
 ## Add an agent
 
-Open **Agents** to [install a new MCP client](docs/agents.md), test an isolated inbox and choose who can send to whom. Dot and Duet keep their existing connections. The [Phase 4 plan](docs/phase-4.md) includes a guided personal Gemini test.
+Choose **Install agent** in **My agents** to [install a new MCP client](docs/agents.md), test an isolated inbox and choose who can send to whom. Dot and Duet keep their existing connections. The [Phase 4 plan](docs/phase-4.md) includes a guided personal Gemini test.
 
 ## Inspect relay traffic
 

@@ -33,7 +33,7 @@ Use the [release rehearsal](development.md#rehearse-migration-12) with schema 11
 
 [Migration 12](../IdentitySchema.roc) runs after the immutable statements for versions 1–11. A single constrained `organization` row stores a random organization ID, a separate owner handle, mode and policy revision. The `organization_agents` table associates each existing registry row with that organization. A trigger assigns new registrations. The `connections` view combines lifecycle state, compatibility settings and effective restrictions. Shared organizations and cross-owner routing are deferred.
 
-Each OAuth grant still belongs to the agent named by its original `owner`. The switch fails closed for unmapped agents, grants and subscriptions. `grant_continuity` tracks refresh timestamps for original grants, updated on access rotation. **My agents** shows remaining original grants and refresh counts. Expand **Review permissions and grant expiry** to compare client, agent, scopes, expiry and observed refresh times. An absent timestamp gives no evidence of renewal.
+Each OAuth grant still belongs to the agent named by its original `owner`. The switch fails closed for unmapped agents, grants and subscriptions. `grant_continuity` tracks refresh timestamps for original grants, updated on access rotation. Before switching, expand **Review permissions and grant expiry** to compare client, agent, scopes, expiry and observed refresh times. After switching, select an agent from **My agents** to review **Connected apps**. Use **My account** for passkeys, recovery codes and sign-out. An absent timestamp gives no evidence of renewal.
 
 ### 3. Build passkey sign-in and recovery
 

@@ -1,11 +1,11 @@
 import Identity
 import Registry
 import AgentsPage
+import Views
 import rook.Html
 import rook.Attr
 
 OwnerPage :: [].{
-	Continuity : { total : I64, refreshed : I64, present : I64 }
 	login : Html, Bool, Bool -> List(Html)
 	login = |csrf, setup, active| [
 		if setup {
@@ -53,12 +53,12 @@ OwnerPage :: [].{
 		Html.a([Attr.class("primary"), Attr.href("/account")], [t("I saved my codes · Continue")]),
 	]
 
-	account : Html, Bool, List(Registry.Agent), List(Identity.Key), Continuity, List(Registry.Grant) -> List(Html)
-	account = |csrf, active, agents, keys, continuity, grants| [
-		Html.form([Attr.class("quiet"), Attr.method("post"), Attr.action("/logout")], [csrf, Html.button([], [t("Sign out")])]),
-		p("Your personal organization · ${agents.len().to_str()} connections"),
-		p("Chats and apps sharing a connection also share its inbox and permissions. Last use is the latest authenticated request in UTC."),
-		Html.ul([Attr.class("agents")], agents.map(|a| AgentsPage.card(a, active))),
+	# Only the enrolled owner sees the transition. Activated owners go straight
+	# to the same directory used by the management console.
+	review : Html, List(Registry.Agent), List(Registry.Grant) -> List(Html)
+	review = |csrf, agents, grants| [
+		p("Check your agents and their permissions before switching to passkeys."),
+		Html.ul([Attr.class("agents")], agents.map(|a| AgentsPage.card(a, False))),
 		Html.when(
 			!grants.is_empty(),
 			Html.details(
@@ -81,27 +81,55 @@ OwnerPage :: [].{
 				],
 			),
 		),
-		if active {
-			Html.a([Attr.class("primary"), Attr.href("/manage/agents")], [t("Manage agents")])
-		} else {
-			form(
-				csrf,
-				"/account/change",
-				[
-					Html.h2([], [t("Finish switching to passkeys")]),
-					p("Check your agents above. This signs out other browsers and disables mailbox passwords permanently. Your agents keep their grants and subscriptions."),
-					Html.label([], [Html.input([Attr.type_("checkbox"), Attr.name("saved"), Attr.value("yes"), Attr.required]), t(" I saved my recovery codes and checked my connections.")]),
-					hidden("action", "switch"),
-					button("Confirm and switch"),
-				],
-			)
-		},
-		Html.h2([], [t("Migration checks")]),
-		p("${continuity.present.to_str()} of ${continuity.total.to_str()} original grants remain. ${continuity.refreshed.to_str()} have refreshed since the migration."),
+		form(
+			csrf,
+			"/account/change",
+			[
+				Html.h2([], [t("Finish switching to passkeys")]),
+				p("Switching signs out other browsers and permanently disables mailbox passwords. Your agents stay connected."),
+				Html.label([], [Html.input([Attr.type_("checkbox"), Attr.name("saved"), Attr.value("yes"), Attr.required]), t(" I saved my recovery codes and checked my connections.")]),
+				hidden("action", "switch"),
+				button("Confirm and switch"),
+			],
+		),
+		sign_out(csrf),
+	]
+
+	settings : Html, List(Identity.Key) -> List(Html)
+	settings = |csrf, keys| [
+		Html.div([Attr.class("directory-title")], [p("Manage how you sign in to Agent Relay."), sign_out(csrf)]),
 		Html.h2([], [t("Passkeys")]),
-		Html.ul([], keys.map(|key| Html.li([], [Html.strong([], [t("Passkey ${key.number.to_str()}")]), p("Added ${key.created} UTC"), Html.when(active and keys.len() > 1, form(csrf, "/account/change", [hidden("action", "remove"), hidden("target", key.number.to_str()), button("Remove passkey")]))]))),
-		Html.when(active, form(csrf, "/account/begin", [hidden("_kind", "add"), p("Confirm with an existing passkey. Then create a new one and choose it again to verify it."), button("Add passkey")])),
-		Html.when(active, form(csrf, "/account/change", [hidden("action", "codes"), p("Replacing recovery codes invalidates all older codes."), button("Replace recovery codes")])),
+		Html.ul(
+			[Attr.class("account-rows")],
+			keys.map(
+				|key| Html.li(
+					[],
+					[
+						Views.icon(Lock),
+						Html.div(
+							[],
+							[
+								Html.strong([], [t("Passkey ${key.number.to_str()}")]),
+								Html.small([], [t("Added ${key.created} UTC")]),
+								Html.when(!key.used.is_empty(), Html.small([], [t("Last used ${key.used} UTC")])),
+							],
+						),
+						Html.when(keys.len() > 1, Html.form([Attr.class("quiet"), Attr.method("post"), Attr.action("/account/change")], [csrf, hidden("action", "remove"), hidden("target", key.number.to_str()), button("Remove passkey")])),
+					],
+				),
+			),
+		),
+		Html.form(
+			[Attr.method("post"), Attr.action("/account/begin"), Attr.class("key-action")],
+			[
+				csrf,
+				hidden("_kind", "add"),
+				p("Add a backup passkey on another device. Confirm with an existing passkey first."),
+				Html.button([], [Views.icon(Plus), t("Add passkey")]),
+			],
+		),
+		Html.h2([], [t("Recovery codes")]),
+		Html.form([Attr.method("post"), Attr.action("/account/change"), Attr.class("key-action quiet")], [csrf, hidden("action", "codes"), p("Keep your codes somewhere safe. Replacing them invalidates all previous codes."), button("Replace recovery codes")]),
 	]
 
 	inspect : Html -> List(Html)
@@ -115,6 +143,8 @@ p = |text| Html.p([], [t(text)])
 hidden = |key, value| Html.input([Attr.type_("hidden"), Attr.name(key), Attr.value(value)])
 
 button = |label| Html.button([], [t(label)])
+
+sign_out = |csrf| Html.form([Attr.class("quiet"), Attr.method("post"), Attr.action("/logout")], [csrf, button("Sign out")])
 
 secret = |label, name| Html.label([], [t(label), Html.input([Attr.type_("password"), Attr.name(name), Attr.autocomplete("off"), Attr.required])])
 

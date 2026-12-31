@@ -59,7 +59,7 @@ Views :: [].{
 	header : Str, Str -> Html
 	header = |area, owner| {
 		tabs = if Identity.human(owner) {
-			[("/account", "My agents"), ("/manage", "Activity"), ("/manage/agents", "Agents"), ("/manage?kind=problems", "Failures"), ("/security", "Security")]
+			[("/manage/agents", "My agents"), ("/manage", "Activity"), ("/manage?kind=problems", "Failures"), ("/security", "Security")]
 		} else [("/manage", "Activity"), ("/manage/agents", "Agents"), ("/", "Mailbox"), ("/manage?kind=problems", "Failures"), ("/security", "Security")]
 		Html.header(
 			[Attr.class("mast")],
@@ -74,7 +74,7 @@ Views :: [].{
 								Html.span([Attr.class("separator"), Attr.aria("hidden", "true")], [Html.text("/")]),
 								Html.span([Attr.class("workspace")], [icon(Lock), Html.text("Personal")]),
 								if Identity.human(owner) {
-									Html.a([Attr.class("account"), Attr.href("/account"), Attr.data("owner", "true")], [avatar("owner"), Html.text("My account")])
+									Html.a([Attr.class("account"), Attr.href("/account?settings=1"), Attr.data("owner", "true")], [avatar("owner"), Html.text("My account")])
 								} else {
 									Html.a([Attr.class("account"), Attr.href("/"), Attr.title("Open mailbox")], [avatar(owner), Html.text(owner)])
 								},
