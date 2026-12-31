@@ -106,15 +106,22 @@ main.auth>form:not(.quiet),main.unlock>form:not(.quiet){margin:24px 0 0;padding:
 .directory-title p{max-width:510px}
 .directory-title .primary{flex:none}
 .agents li{padding:0}
-.agents a,.agents .agent-card{display:flex;align-items:center;gap:14px;padding:18px 22px 10px;text-decoration:none}
-.agents li:hover{background:var(--canvas);border-radius:12px}
+.agent-card{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(0,1.5fr) auto auto;align-items:center;gap:14px;padding:20px 22px;text-decoration:none;border-radius:11px}
+a.agent-card:hover{background:var(--canvas)}
 .agents .avatar{height:34px;width:34px}
-.agents .badge{margin-left:auto}
 .agents .icon{color:var(--muted)}
-.identity{display:grid;min-width:0}
+.identity,.agent-meta{display:grid;min-width:0;gap:2px}
 .identity strong{font-size:16px}
-.agent-meta{display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap;font-size:13px;color:var(--muted);padding:0 22px 18px 70px}
-.agent-meta small:last-child{margin-left:auto}
+.agent-meta code{color:var(--ink)}
+.agent-meta small{font-size:12px;font-variant-numeric:tabular-nums}
+.account-rows li,.settings .key-action{display:flex;align-items:center;gap:16px}
+.account-rows .quiet{margin-left:auto}
+.account-rows small{display:block;font-variant-numeric:tabular-nums}
+main.settings>form.key-action{padding:20px 22px;border:1px solid var(--edge);border-radius:12px;background:var(--surface);margin-top:12px;box-shadow:var(--shadow);flex-wrap:wrap}
+.settings form.key-action p{margin:0;flex:1 1 245px}
+.settings form.key-action [role=alert]{flex-basis:100%}
+.settings form.key-action button{margin-left:auto}
+.directory-title .quiet{flex:none}
 dl{display:grid;grid-template-columns:42% 1fr;row-gap:16px;padding:22px}
 dt{color:var(--muted)}
 dd{font-weight:500;min-width:0}
@@ -136,12 +143,12 @@ dd{font-weight:500;min-width:0}
   .mast nav{gap:0;justify-content:space-between}
   .mast nav a{padding-inline:0;font-size:13px;height:40px}
   h1{font-size:26px}
-  .directory-title{display:block}
-  .directory-title .primary{margin-top:16px}
-  .agent-meta{display:grid;gap:4px;padding:0 16px 16px}
-  .agent-meta small:last-child{margin-left:0}
-  .agents a,.agents .agent-card{padding:15px 16px;gap:10px}
-  .agents .avatar{width:26px;height:26px}
+  .directory-title{flex-wrap:wrap;gap:12px;margin-bottom:20px}
+  .agent-card{grid-template-columns:auto minmax(0,1fr) auto auto;padding:16px;gap:8px 10px}
+  .agent-meta{grid-column:2/-1;grid-row:2;display:flex;gap:0 12px;align-items:baseline;flex-wrap:wrap}
+  .agents .avatar{width:28px;height:28px}
+  .account-rows li{flex-wrap:wrap;gap:10px}
+  .settings form.key-action button{margin-left:0}
   main:not(.dashboard)>form:not(.quiet),li,dl{padding:16px}
   main.auth,main.unlock{padding:24px}
   select,input:not([type=checkbox]){font-size:16px}

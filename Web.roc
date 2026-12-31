@@ -564,9 +564,12 @@ directory! = |req, ctx, login| {
 	} else if req.query("install") == Ok("1") {
 		settings(req, ctx, { owner: login.owner(), title: "Install agent", status: 200 }, |csrf| AgentsPage.install(csrf, agents))
 	} else {
-		settings(req, ctx, { owner: login.owner(), title: "Agents", status: 200 }, |_| AgentsPage.index(agents))
+		agent_index(req, ctx, login.owner(), agents)
 	}
 }
+
+agent_index : Req, Web.Context, Str, List(Registry.Agent) -> Answer
+agent_index = |req, ctx, owner, agents| settings(req, ctx, { owner, title: if (Identity.human(owner)) "My agents" else "Agents", status: 200 }, |_| AgentsPage.index(agents))
 
 account_login! : Req, Web.Context => Answer
 account_login! = |req, ctx| {
@@ -584,12 +587,18 @@ account! = |req, ctx| {
 	}
 	conn = SQLite.pool(ctx.db)
 	org = Identity.org!(conn)?
-	keys = Identity.keys!(conn)?
+	owner = login.owner()
+	if org.mode == "active" and req.query("settings") == Ok("1") {
+		keys = Identity.keys!(conn)?
+		return page(req, ctx, { owner, title: "My account", status: 200 }, |csrf| OwnerPage.settings(csrf, keys))
+	}
 	agents = Registry.list!(ctx.db) ? |_| Unavailable
+	if org.mode == "active" {
+		res = agent_index(req, ctx, owner, agents)?
+		return Ok(Htmx.vary(res).no_store())
+	}
 	grants = Registry.grants!(ctx.db, "")?
-	continuity : OwnerPage.Continuity
-	continuity = SQLite.query("SELECT count(*) AS total,count(g.refreshed) AS refreshed,count(c.id) AS present FROM grant_continuity g LEFT JOIN rook_oauth_connections c ON c.id=g.grant_id").one!(conn, {}) ? |_| Unavailable
-	page(req, ctx, { owner: login.owner(), title: "My agents", status: 200 }, |csrf| OwnerPage.account(csrf, org.mode == "active", agents, keys, continuity, grants))
+	page(req, ctx, { owner, title: "My agents", status: 200 }, |csrf| OwnerPage.review(csrf, agents, grants))
 }
 
 owner_change! : Req, Web.Context => Answer
@@ -605,7 +614,7 @@ owner_change! = |req, ctx| {
 	}
 	op = Identity.operator(ctx.identity, req, login.owner())?
 	match Identity.change!(ctx.db, op, fields.get("action") ?? "", fields.get("target") ?? "", fields.get("agent") ?? "") {
-		Ok(Done) => Ok(Res.redirect("/account").no_store())
+		Ok(Done) => Ok(if (fields.get("action") == Ok("remove")) Res.redirect("/account?settings=1").no_store() else Res.redirect("/account").no_store())
 		Ok(Codes(codes)) => show_codes(req, ctx, codes)
 		Err(Denied) => Ok(Res.forbidden().no_store())
 		Err(Unavailable) => Err(Unavailable)
@@ -676,7 +685,7 @@ ceremony! = |req, ctx| {
 		}
 		Ok(Added) => {
 			Throttle.finish!(store, attempt, Succeeded)?
-			Ok(Res.redirect("/account").no_store())
+			Ok(Res.redirect("/account?settings=1").no_store())
 		}
 		Ok(Pending(data)) => {
 			Throttle.finish!(store, attempt, Cancelled)?

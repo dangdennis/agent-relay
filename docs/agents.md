@@ -1,6 +1,6 @@
 # Install an agent
 
-Sign in at `/account` with your passkey and choose **Manage agents → Install agent**. Confirm registration with a fresh passkey assertion. While the [account switch](identity-migration.md) is pending, use the original mailbox login and confirm the other password in **Activity**. New agents receive no dashboard access.
+Sign in at `/account` with your passkey and choose **My agents → Install agent**. Confirm registration with a fresh passkey assertion. While the [account switch](identity-migration.md) is pending, use the original mailbox login and confirm the other password in **Activity**. New agents receive no dashboard access.
 
 ## Walk through setup
 
