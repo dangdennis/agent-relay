@@ -5,6 +5,7 @@ import rook.Html
 import rook.Htmx
 import rook.Req
 import rook.Res
+import Identity
 import Store
 import Events
 import Security
@@ -15,11 +16,11 @@ Views :: [].{
 
 	document : Str, Str, Str, List(Html) -> Html.Document
 	document = |path, owner, title, content| {
-		auth = path == "/login" or path == "/oauth/authorize"
+		auth = path.starts_with("/account/") or path == "/login" or path == "/oauth/authorize"
 		width = if (auth) "auth" else if (path == "/manage") "unlock" else if (path == "/") "mailbox" else "settings"
 		Html.page({
 			title: "${title} · Agent Relay",
-			head: [favicon, stylesheet],
+			head: [favicon, stylesheet, Html.when(auth or Identity.human(owner), passkeys)],
 			body: [
 				if (auth) Html.div([Attr.class("auth-brand")], [wordmark]) else header(path, owner),
 				Html.main([Attr.class(width)], [Html.h1([], [Html.text(title)])].concat(content)),
@@ -43,6 +44,7 @@ Views :: [].{
 				head: [
 					favicon,
 					stylesheet,
+					Html.when(Identity.human(owner), passkeys),
 					Html.link([Attr.rel("stylesheet"), Attr.href("/activity.css")]),
 					Html.meta([Attr.name("htmx-config"), Attr.content(htmx_config)]),
 					Html.script([Attr.src("/htmx-2.0.11.min.js"), Attr.defer], []),
@@ -56,7 +58,9 @@ Views :: [].{
 
 	header : Str, Str -> Html
 	header = |area, owner| {
-		tabs = [("/manage", "Activity"), ("/manage/agents", "Agents"), ("/", "Mailbox"), ("/manage?kind=problems", "Failures"), ("/security", "Security")]
+		tabs = if Identity.human(owner) {
+			[("/account", "My agents"), ("/manage", "Activity"), ("/manage/agents", "Agents"), ("/manage?kind=problems", "Failures"), ("/security", "Security")]
+		} else [("/manage", "Activity"), ("/manage/agents", "Agents"), ("/", "Mailbox"), ("/manage?kind=problems", "Failures"), ("/security", "Security")]
 		Html.header(
 			[Attr.class("mast")],
 			[
@@ -69,7 +73,11 @@ Views :: [].{
 								Html.a([Attr.href("/")], [wordmark]),
 								Html.span([Attr.class("separator"), Attr.aria("hidden", "true")], [Html.text("/")]),
 								Html.span([Attr.class("workspace")], [icon(Lock), Html.text("Personal")]),
-								Html.a([Attr.class("account"), Attr.href("/"), Attr.title("Open mailbox")], [avatar(owner), Html.text(owner)]),
+								if Identity.human(owner) {
+									Html.a([Attr.class("account"), Attr.href("/account"), Attr.data("owner", "true")], [avatar("owner"), Html.text("My account")])
+								} else {
+									Html.a([Attr.class("account"), Attr.href("/"), Attr.title("Open mailbox")], [avatar(owner), Html.text(owner)])
+								},
 							],
 						),
 						Html.nav([Attr.aria("label", "Console")], tabs.map(|(href, label)| Html.a([Attr.href(href), Attr.when(href.starts_with("/manage"), Htmx.boost(True)), Attr.when(area == href, Attr.aria("current", "page"))], [Html.text(label)]))),
@@ -99,8 +107,10 @@ Views :: [].{
 		Html.svg([Attr.class("icon"), Attr.width(16), Attr.height(16), Attr.attr("viewBox", "0 0 24 24"), Attr.aria("hidden", "true")], [Html.element("path", [Attr.attr("d", path)], [])])
 	}
 
-	approval : Html, Str, OAuth.Consent, Str, List(Str) -> List(Html)
-	approval = |csrf, owner, consent, problem, pending| {
+	approval : Html, Str, OAuth.Consent, Str, List(Str), List(Str) -> List(Html)
+	approval = |csrf, owner, consent, problem, pending, existing| {
+		personal = Identity.human(owner)
+		identity = if (personal) "the personal owner" else owner
 		place = if (consent.is_local()) "a program on this computer" else consent.host()
 		choices = consent.scopes().map(
 			|{ scope, description }| Html.label(
@@ -112,12 +122,14 @@ Views :: [].{
 			),
 		)
 		actions = [
-			Html.button([Attr.name("answer"), Attr.value("approve")], [Html.text("Connect ${owner}")]),
-			Html.button([Attr.name("answer"), Attr.value("deny")], [Html.text("Cancel")]),
+			Html.button([Attr.name("answer"), Attr.value("approve")], [Html.text(if (personal) "Authorize connection" else "Connect ${owner}")]),
+			Html.button([Attr.name("answer"), Attr.value("deny"), Attr.attr("formnovalidate", "")], [Html.text("Cancel")]),
 		]
-		legacy = Html.form([Attr.method("post")], [csrf].concat(choices).concat(actions))
+		attrs = [Attr.method("post"), Attr.when(personal, Attr.data("confirm", "true"))]
+		picker = Html.label([], [Html.text("Existing connection · shares its mailbox"), Html.select([Attr.required, Attr.name("agent")], [Html.option([Attr.value("")], [Html.text("Choose a connection")])].concat(existing.map(|id| Html.option([Attr.value(id)], [Html.text(id)]))))])
+		legacy = Html.form(attrs, [csrf, Html.when(personal, picker)].concat(choices).concat(actions))
 		[
-			Html.p([], [Html.text("You are signed in as ${owner}. Access goes to ${place}. Anyone can choose an agent's name, so continue only if you started this.")]),
+			Html.p([], [Html.text("You are signed in as ${identity}. Access goes to ${place}. Anyone can choose an agent's name, so continue only if you started this.")]),
 			Html.when(!problem.is_empty(), Html.p([Attr.role("alert")], [Html.text(problem)])),
 			if pending.is_empty() {
 				legacy
@@ -125,7 +137,7 @@ Views :: [].{
 				Html.fragment([
 					Html.h2([], [Html.text("Connect a new agent")]),
 					Html.form(
-						[Attr.method("post")],
+						attrs,
 						[
 							csrf,
 							Html.label([], [Html.text("Agent ID"), Html.select([Attr.name("agent")], pending.map(|id| Html.option([Attr.value(id)], [Html.text(id)])))]),
@@ -134,7 +146,7 @@ Views :: [].{
 							Html.button([Attr.name("answer"), Attr.value("enroll")], [Html.text("Connect new agent")]),
 						],
 					),
-					Html.details([], [Html.summary([], [Html.text("Connect ${owner} instead or cancel")]), legacy]),
+					Html.details([], [Html.summary([], [Html.text(if (personal) "Choose an existing connection or cancel" else "Connect ${owner} instead or cancel")]), legacy]),
 				])
 			},
 		]
@@ -142,6 +154,7 @@ Views :: [].{
 
 	login : Html, Str -> List(Html)
 	login = |csrf, problem| [
+		Html.a([Attr.href("/account")], [Html.text("Use a personal passkey")]),
 		Html.p([], [Html.text("Use your relay credentials. Only connect a client if you started the request.")]),
 		Html.when(!problem.is_empty(), Html.p([Attr.role("alert")], [Html.text(problem)])),
 		Html.form(
@@ -175,18 +188,28 @@ Views :: [].{
 	security : Html, Str, Str, Security.Policy, List(Security.Event) -> List(Html)
 	security = |csrf, owner, peer, policy, events| {
 		choice = |action, label| Html.option([Attr.value(action)], [Html.text(label)])
-		choices = [
-			choice("", "Choose an action"),
-			if (policy.dot == 0) choice("suspend-dot", "Suspend Dot") else choice("resume-dot", "Resume Dot"),
-			if (policy.duet == 0) choice("suspend-duet", "Suspend Duet") else choice("resume-duet", "Resume Duet"),
+		personal = Identity.human(owner)
+		mailbox = if personal {
+			[]
+		} else {
+			[
+				if (policy.dot == 0) choice("suspend-dot", "Suspend Dot") else choice("resume-dot", "Resume Dot"),
+				if (policy.duet == 0) choice("suspend-duet", "Suspend Duet") else choice("resume-duet", "Resume Duet"),
+			]
+		}
+		choices = [choice("", "Choose an action")].concat(mailbox).concat([
 			if (policy.read_only == 0) choice("read-only", "Make mailboxes read-only") else choice("read-write", "Allow mailbox writes"),
 			if (policy.paused == 0) choice("pause-webhooks", "Pause all webhooks") else choice("resume-webhooks", "Resume webhooks"),
 			choice("revoke-all", "Revoke all connections and sign out everyone"),
-		]
+		])
 		[
-			Html.a([Attr.href("/")], [Html.text("Back to ${owner} mailbox")]),
-			alert(policy.dot != 0, "Dot is suspended."),
-			alert(policy.duet != 0, "Duet is suspended."),
+			if personal {
+				Html.a([Attr.href("/manage/agents")], [Html.text("Manage individual connections")])
+			} else {
+				Html.a([Attr.href("/")], [Html.text("Back to ${owner} mailbox")])
+			},
+			alert(!personal and policy.dot != 0, "Dot is suspended."),
+			alert(!personal and policy.duet != 0, "Duet is suspended."),
 			alert(policy.read_only != 0, "All mailboxes are read-only."),
 			alert(policy.paused != 0, "Webhook delivery is paused."),
 			Html.p([], [Html.text("Suspension stops agent access and incoming notifications for one mailbox. Read-only mode blocks mailbox changes. Pause webhooks separately to stop delivery.")]),
@@ -195,7 +218,7 @@ Views :: [].{
 				[
 					csrf,
 					Html.label([], [Html.text("Action "), Html.select([Attr.name("action"), Attr.required], choices)]),
-					Html.label([], [Html.text("Confirm with the ${peer} mailbox password"), Html.input([Attr.type_("password"), Attr.autocomplete("off"), Attr.name("password"), Attr.required])]),
+					Html.when(!personal, Html.label([], [Html.text("Confirm with the ${peer} mailbox password"), Html.input([Attr.type_("password"), Attr.autocomplete("off"), Attr.name("password"), Attr.required])])),
 					Html.button([], [Html.text("Apply change")]),
 				],
 			),
@@ -279,3 +302,5 @@ expect claim_count(1) == "1 claim"
 expect claim_count(0) == "0 claims"
 expect webhook_status("") == "No webhook receipt"
 expect webhook_status("204") == "Last webhook status 204"
+
+passkeys = Html.script([Attr.src("/passkeys.js"), Attr.defer], [])

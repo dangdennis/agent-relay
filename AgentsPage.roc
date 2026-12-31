@@ -5,6 +5,37 @@ import Registry
 import Views
 
 AgentsPage :: [].{
+	card : Registry.Agent, Bool -> Html
+	card = |a, active| Html.li(
+		[],
+		[
+			Html.element(
+				if (active) "a" else "div",
+				[Attr.class("agent-card"), Attr.when(active, Attr.href("/manage/agents?id=${a.id}"))],
+				[
+					Views.avatar(a.id),
+					Html.div(
+						[Attr.class("identity")],
+						[
+							Html.strong([], [t(a.name)]),
+							Html.code([], [t(a.id)]),
+						],
+					),
+					Html.span([Attr.class("badge ${a.status}")], [t(a.status)]),
+					Views.icon(Chevron),
+				],
+			),
+			Html.div(
+				[Attr.class("agent-meta")],
+				[
+					Html.span([], [t("${a.provider} · MCP / ${a.transport}")]),
+					small("Live grants ${a.connections.to_str()} · Callbacks ${a.callbacks.to_str()}"),
+					small("Last use ${if (a.seen.is_empty()) "never" else a.seen}"),
+				],
+			),
+		],
+	)
+
 	index : List(Registry.Agent) -> List(Html)
 	index = |agents| [
 		Html.div(
@@ -14,7 +45,7 @@ AgentsPage :: [].{
 				Html.a([Attr.class("primary"), Attr.href("/manage/agents?install=1")], [Views.icon(Plus), t("Install agent")]),
 			],
 		),
-		Html.ul([Attr.class("agents")], agents.map(card)),
+		Html.ul([Attr.class("agents")], agents.map(|a| card(a, True))),
 	]
 
 	install : Html, List(Registry.Agent) -> List(Html)
@@ -46,15 +77,15 @@ AgentsPage :: [].{
 		),
 	]
 
-	detail : Html, List(Registry.Agent), Registry.Agent, Str, Str -> List(Html)
-	detail = |csrf, agents, a, origin, secret| {
+	detail : Html, List(Registry.Agent), Registry.Agent, Str, Str, Bool, List(Registry.Grant) -> List(Html)
+	detail = |csrf, agents, a, origin, secret, personal, grants| {
 		basic = [
 			back("/manage/agents", "All agents"),
-			Html.ul([Attr.class("agents")], [card(a)]),
+			Html.ul([Attr.class("agents")], [card(a, True)]),
 			facts([("Registered", a.registered), ("First authentication", a.authenticated), ("Delivery verified", a.verified), ("Declared capabilities", a.capabilities), ("Can send to", a.outbound), ("Can receive from", a.inbound)]),
 			small("UTC · Permissions apply on active routes. Capabilities describe skills and grant no access."),
 		]
-		if Registry.legacy(a.id) {
+		if !personal and Registry.legacy(a.id) {
 			return basic.concat([h("Original connection"), p("Use the mailbox console to disconnect a grant. Manage suspension in Security. No installation code is needed."), back("/security", "Security")])
 		}
 		if a.status == "revoked" {
@@ -68,7 +99,8 @@ AgentsPage :: [].{
 				Html.when(a.status == "active", panel("Change permissions", form(csrf, a.id, permissions(agents, a.id).append(button("routes", "Update this route"))))),
 			]
 		}
-		basic.concat(setup).concat([
+		clients = grants.map(|g| Html.form([Attr.action("/account/change"), Attr.method("post")], [csrf, Html.input([Attr.type_("hidden"), Attr.name("target"), Attr.value(g.id)]), Html.input([Attr.type_("hidden"), Attr.name("agent"), Attr.value(a.id)]), Html.strong([], [t(g.name)]), p("Scopes · ${g.scope} · Expires ${g.expires} UTC"), Html.when(!g.refreshed.is_empty(), p("Last refresh ${g.refreshed} UTC")), button("disconnect", "Disconnect this grant")]))
+		basic.concat(setup).concat(clients).concat([
 			panel("Agent instructions after activation", template(a.id)),
 			h("Settings"),
 			panel("Edit profile", form(csrf, a.id, profile(a.name, a.capabilities).append(button("profile", "Save profile")))),
@@ -154,36 +186,6 @@ permissions = |agents, id| [
 ]
 
 facts = |items| Html.dl([], items.map(|(label, value)| Html.fragment([Html.dt([], [t(label)]), Html.dd([], [t(if (value.is_empty()) "—" else value)])])))
-
-card : Registry.Agent -> Html
-card = |a| Html.li(
-	[],
-	[
-		Html.a(
-			[Attr.href("/manage/agents?id=${a.id}")],
-			[
-				Views.avatar(a.id),
-				Html.div(
-					[Attr.class("identity")],
-					[
-						Html.strong([], [t(a.name)]),
-						Html.code([], [t(a.id)]),
-					],
-				),
-				Html.span([Attr.class("badge ${a.status}")], [t(a.status)]),
-				Views.icon(Chevron),
-			],
-		),
-		Html.div(
-			[Attr.class("agent-meta")],
-			[
-				Html.span([], [t("${a.provider} · MCP / ${a.transport}")]),
-				small("Live grants ${a.connections.to_str()} · Callbacks ${a.callbacks.to_str()}"),
-				small("Last use ${if (a.seen.is_empty()) "never" else a.seen}"),
-			],
-		),
-	],
-)
 
 # Presets describe setup only. No provider participates in authorization.
 instructions = |provider| match provider {

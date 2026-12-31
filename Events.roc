@@ -175,7 +175,9 @@ expect notification("{\"sid\":\"s\",\"message\":42}") == Err(Invalid)
 active_sql =
 	\\SELECT s.sid,datetime(min(s.expires,c.expires),'unixepoch') AS expires
 	\\FROM subscriptions s JOIN agent_grants c ON s.grant_id=c.id
-	\\WHERE c.owner=:owner AND c.status='active' AND c.transport='push' AND min(s.expires,c.expires)>:now
+	\\WHERE c.owner=:owner AND (c.status='active' OR (c.status='suspended'
+	\\ AND EXISTS(SELECT 1 FROM connections a WHERE a.id=c.owner AND a.queue_suspended)))
+	\\ AND c.transport='push' AND min(s.expires,c.expires)>:now
 	\\ORDER BY expires
 
 # Recheck the grant and pending state after queueing, before calling the network.
@@ -303,7 +305,7 @@ can_subscribe = "c.id=:grant AND c.transport='push' AND min(c.expires,c.access_e
 # grant-bound destination can renew after activation. A different URL needs
 # another enrollment and probe. Keep existing clients' multi-subscription API.
 permitted_destination =
-	\\(c.owner IN ('dot','duet') OR
+	\\(c.multiple OR
 	\\ (c.status='testing' AND NOT EXISTS(SELECT 1 FROM subscriptions s WHERE s.grant_id=c.id AND s.sid<>:sid AND s.expires>0)) OR
 	\\ EXISTS(SELECT 1 FROM subscriptions s WHERE s.grant_id=c.id AND s.sid=:sid AND s.expires>0))
 

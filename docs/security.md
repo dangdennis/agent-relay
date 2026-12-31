@@ -28,7 +28,9 @@ This protects a copied database when the wrapping secret stays private. The runn
 
 ## Owner controls
 
-Open `/security` from the signed-in console. Each change requires a CSRF token and fresh verification of the **other** mailbox password, subject to the login rate limits. For example, sign in as Dot and confirm with Duet's password. This assumes a single human owns both mailboxes and keeps both passwords out of agent context. The two passwords are the same type of factor. MCP tokens have no administrative access.
+Open `/security` from the signed-in console. After [activation](identity-migration.md), a live owner session and CSRF token allow immediate suspension, read-only mode and a webhook pause. Restoring access, changing permissions, adding or removing passkeys, replacing recovery codes, releasing retained content and issuing or revoking credentials require fresh confirmation. Rook verifies user presence and verification, origin, challenge and credential. Confirmations cover the session, owner, request target, ordered parameters and current policy revision. The server consumes each successful proof in the same transaction as its effect.
+
+Until activation, sign in to a mailbox and confirm the other password for the existing controls. The owner must verify both passwords to start setup. MCP tokens cannot administer the relay. Each recovery code authorizes only a replacement passkey ceremony. Successful replacement invalidates old keys, recovery codes and browser sessions.
 
 | Action | Effect |
 | --- | --- |
@@ -45,6 +47,6 @@ Both mailbox consoles show a warning when restrictions are active, a control pas
 
 ## Registry credentials
 
-The [agent installation wizard](agents.md) requires the existing signed, short-lived dashboard elevation and CSRF protection. An installation token is random and stored as a digest tied to the verified operator session. The signed session binds the consent page to its full request target. The relay uses Rook's public OAuth storage interface for a request-local authorization-code writer. It atomically consumes the matching enrollment, selects the pending subject from storage, persists the client, redirect, PKCE challenge, resource and scopes from Rook, and records consent. Keep this adapter aligned with the pinned Rook SQLite schema. The normal Rook code exchange, refresh, bearer checks and disconnect APIs are unchanged.
+The [agent installation wizard](agents.md) requires owner authorization and CSRF protection. An installation token is random and stored as a digest tied to the verified operator session. The signed session binds the consent page to its full request target. The relay uses Rook's public OAuth storage interface for a request-local authorization-code writer. It atomically consumes the matching enrollment, selects the pending subject from storage, persists the client, redirect, PKCE challenge, resource and scopes from Rook, and records consent. Keep this adapter aligned with the pinned Rook SQLite schema. The normal Rook code exchange, refresh, bearer checks and disconnect APIs are unchanged.
 
-Only the elevated owner may inspect a retained message outside the signed-in mailbox. That disclosure requires a matching message and trace, applies the same retention cutoff and commits a separate owner inspection event. Regular browser history and MCP reads remain participant-only. Permission edits record the validated peer and direction. Capabilities are descriptive. Classification rules and content filtering remain future work.
+Only the owner may inspect a retained message outside the signed-in mailbox. That disclosure requires a matching message and trace, applies the same retention cutoff and commits a separate owner inspection event. Regular browser history and MCP reads remain participant-only. Permission edits record the validated peer and direction. Capabilities are descriptive. Classification rules and content filtering remain future work.

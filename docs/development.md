@@ -75,6 +75,7 @@ Python runs only in tests. The smoke suite first checks the production binary re
 | --- | --- |
 | [main.roc](../main.roc) | Environment, origins, startup credentials and port |
 | [Web.roc](../Web.roc) | App assembly, migrations, OAuth, sessions, CSRF, HTTP routes and job runner |
+| [IdentitySchema.roc](../IdentitySchema.roc), [Identity.roc](../Identity.roc) and [OwnerPage.roc](../OwnerPage.roc) | Migration 12, ownership, passkeys, recovery and account management |
 | [RegistrySchema.roc](../RegistrySchema.roc) and [Registry.roc](../Registry.roc) | Migration 11, lifecycle, permissions and the owner directory |
 | [Enrollment.roc](../Enrollment.roc), [Probe.roc](../Probe.roc) and [AgentsPage.roc](../AgentsPage.roc) | Delegated OAuth consent, synthetic inbox and installation wizard |
 | [Security.roc](../Security.roc) | Mailbox pairing, write authorization, owner controls, revocation and security events |
@@ -151,3 +152,22 @@ RELAY_PREVIOUS_BIN=build/v10 RELAY_FALLBACK_BIN=build/registry-fallback mise run
 ```
 
 The rehearsal uses a disposable WAL database, injects a conflicting table during upgrade, verifies DDL rollback, upgrades, refreshes an existing grant, replays a receipt, checks old-binary refusal and exercises a write through the compatible fallback. It then checks recovery on the current build, refusal to run a two-agent fallback after registration and an isolated pre-upgrade restore. The normal suite also installs a third synthetic caller, follows an explicit three-party handoff, exercises polling and signed delivery and races revocation against renewal.
+
+## Rehearse migration 12
+
+Use the actual v11 service and a fallback that understands passkey-only mode. The historical recipes above require their corresponding historical checkout. Run this recipe on schema 12. Use disposable paths.
+
+```sh
+mkdir -p build/v11-src build/owner-src
+git archive e55e2b4 -- '*.roc' assets | tar -x -C build/v11-src
+git archive 41dd9b0 -- '*.roc' assets | tar -x -C build/owner-src
+mise exec -- roc build --opt=dev --output=build/v11 build/v11-src/main.roc
+mise exec -- roc build --opt=dev --output=build/passkey-fallback build/owner-src/main.roc
+export RELAY_PREVIOUS_BIN=build/v11 RELAY_FALLBACK_BIN=build/passkey-fallback
+mise run check
+/usr/bin/python3 -I tests/passkeys.py
+```
+
+For a signed subscription spanning the upgrade, build a second v11 executable with the loopback-only platform used in `tests/smoke.py`. Supply its path to the suite with `RELAY_PREVIOUS_FIXTURE_BIN`. The suite compares the sealed subscription row, renews the same ID and verifies signed delivery. Never deploy either callback fixture.
+
+The last command is an additional browser test requiring Node, Playwright and a recent Chromium at `/usr/bin/chromium` or `CHROME`. These are test tools only. It exercises real WebAuthn operations with a virtual authenticator, action substitution, replay, OAuth consent, loss of a device, recovery, stale sessions and both original refresh tokens on a password-free fallback. Reintroducing mailbox secrets must leave the switch in force. The regular smoke suite covers unauthorized setup, CSRF, malformed proof handling, grant isolation, persistence, retries and delivery without browser dependencies.

@@ -1,3 +1,4 @@
+import Identity
 import Audit
 import pf.Sqlite
 import sql.SQLite
@@ -44,7 +45,7 @@ Security :: [].{
 
 	live = "id=:grant AND owner=:owner AND min(expires,access_expires)>unixepoch() AND suspended=0"
 
-	Access : { status : Str, suspended : I64, read_only : I64, transport : Str, directory : I64 }
+	Access : { status : Str, suspended : I64, read_only : I64, transport : Str, peer : Str, directory : I64 }
 
 	access! : Sqlite.Db, Grant => Try([Some(Access), None], [Storage])
 	access! = |db, actor| SQLite.transaction_with!(
@@ -84,8 +85,12 @@ Security :: [].{
 	denied! : Sqlite.Db, Str => Try({}, [Storage])
 	denied! = |db, actor| record!(SQLite.pool(db), actor, "verification-failed")
 
-	change! : Sqlite.Db, Str, Str => Try([PolicyChanged, SessionsRevoked], [Invalid, Storage])
-	change! = |db, actor, action| {
+	change! : Sqlite.Db, Identity.Operator, Str => Try([PolicyChanged, SessionsRevoked], [Invalid, Storage, Denied])
+	change! = |db, operator, action| {
+		actor = operator.actor
+		if Identity.human(actor) and !["pause-webhooks", "resume-webhooks", "read-only", "read-write", "revoke-all"].contains(action) {
+			return Err(Invalid)
+		}
 		statements = match action {
 			"suspend-dot" => ["UPDATE relay_policy SET dot=1"]
 			"resume-dot" => ["UPDATE relay_policy SET dot=0"]
@@ -103,6 +108,11 @@ Security :: [].{
 			db,
 			|_| Storage,
 			|tx| {
+				match Identity.require!(SQLite.within(tx), operator, !["pause-webhooks", "read-only"].contains(action)) {
+					Ok(_) => {}
+					Err(Denied) => return Err(Denied)
+					Err(Unavailable) => return Err(Storage)
+				}
 				for query in statements {
 					tx.execute!({ query, params: {} }) ? |_| Storage
 				}
@@ -132,6 +142,6 @@ record! = |conn, actor, action| {
 }
 
 access_sql =
-	\\SELECT status,suspended,read_only,transport,
-	\\ owner NOT IN ('dot','duet') OR EXISTS(SELECT 1 FROM active_routes WHERE sender=:owner AND recipient NOT IN ('dot','duet')) AS directory
+	\\SELECT status,suspended,read_only,transport,peer,
+	\\ peer='' OR EXISTS(SELECT 1 FROM active_routes WHERE sender=:owner AND recipient<>agent_grants.peer) AS directory
 	\\FROM agent_grants WHERE id=:grant AND owner=:owner AND min(expires,access_expires)>unixepoch()

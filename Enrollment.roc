@@ -1,3 +1,4 @@
+import Identity
 import auth.OAuth
 import auth.Token
 import authdb.SqliteAuth
@@ -22,29 +23,44 @@ Enrollment :: [].{
 		if (count == 1) Ok(proof) else Err(Invalid)
 	}
 
-	storage : Sqlite.Db, Proof -> OAuth.Storage
-	storage = |db, proof| {
+	Selection : [Enrolled(Proof), Existing(Str)]
+	storage : Sqlite.Db, Identity.Operator, Selection -> OAuth.Storage
+	storage = |db, operator, selection| {
 		base = SqliteAuth.oauth(db)
-		{ ..base, add_code!: |code| issue!(db, proof, code) }
+		{ ..base, add_code!: |code| issue!(db, operator, selection, code) }
 	}
 }
 
 eligible =
 	\\agent=:agent AND digest=:digest AND session=:session AND expires>unixepoch()
-	\\ AND EXISTS(SELECT 1 FROM agents WHERE id=:agent AND status='testing')
+	\\ AND EXISTS(SELECT 1 FROM connections WHERE id=:agent AND status='testing')
 	\\ AND EXISTS(SELECT 1 FROM rook_sessions WHERE digest=:session AND expires>unixepoch())
 
-issue! : Sqlite.Db, Enrollment.Proof, OAuth.NewCode => Try({}, [Unavailable])
-issue! = |db, proof, code| SQLite.transaction_with!(
+issue! : Sqlite.Db, Identity.Operator, Enrollment.Selection, OAuth.NewCode => Try({}, [Unavailable])
+issue! = |db, operator, selection, code| SQLite.transaction_with!(
 	db,
 	|_| Unavailable,
 	|tx| {
 		conn = SQLite.within(tx)
-		subject : Str
-		subject = SQLite.query("DELETE FROM agent_enrollments WHERE ${eligible} RETURNING agent").one!(conn, proof) ? |_| Unavailable
 		{ client, redirect, challenge, resource, scope, expires, owner, .. } = code
-		if scope != "mail:read mail:write" {
+		if owner != operator.actor {
 			return Err(Unavailable)
+		}
+		Identity.require!(conn, operator, True) ? |_| Unavailable
+		subject : Str
+		subject = match selection {
+			Enrolled(proof) => {
+				if scope != "mail:read mail:write" {
+					return Err(Unavailable)
+				}
+				SQLite.query("DELETE FROM agent_enrollments WHERE ${eligible} RETURNING agent").one!(conn, proof) ? |_| Unavailable
+			}
+			Existing(agent) => {
+				if !Identity.human(owner) and owner != agent {
+					return Err(Unavailable)
+				}
+				SQLite.query("SELECT id FROM connections WHERE id=:id AND effective='active'").one!(conn, { id: agent }) ? |_| Unavailable
+			}
 		}
 		SQLite.query("DELETE FROM rook_oauth_codes WHERE expires<=unixepoch()").execute!(conn, {}) ? |_| Unavailable
 		SQLite.query(insert_code).execute!(conn, { digest: code.code, client, subject, redirect, challenge, resource, scope, expires }) ? |_| Unavailable

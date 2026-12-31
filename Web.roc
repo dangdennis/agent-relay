@@ -48,6 +48,11 @@ import AgentsPage
 import Enrollment
 import Journal
 import RegistrySchema
+import IdentitySchema
+import Identity
+import OwnerPage
+import auth.Throttle
+import "assets/passkeys.js" as passkeys_script : Str
 import Audit
 import Events
 import jobs.Runner
@@ -58,6 +63,8 @@ Web :: [].{
 
 	Context : {
 		db : Sqlite.Db,
+		identity : Identity.Site,
+		owner_store : Logins.Store,
 		vault : Vault,
 		site : Deployment,
 		csrf : Csrf.Config,
@@ -88,8 +95,14 @@ Web :: [].{
 				{ version: 9, statements: Security.schema },
 				{ version: 10, statements: Journal.schema },
 				{ version: 11, statements: RegistrySchema.schema },
+				{ version: 12, statements: IdentitySchema.schema },
 			],
 		) ? |_| Fail("cannot migrate ${file}")
+		org = Identity.org!(SQLite.pool(db)) ? |_| Fail("cannot open organization")
+		if org.mode != "active" and users.is_empty() {
+			return Err(Fail("missing Dot and Duet passwords for initial setup"))
+		}
+		owner_store = Logins.Store.for_account(SqliteAuth.logins(db), org.owner) ? |_| Fail("invalid owner")
 		SQLite.query(Store.redact_sql).execute!(SQLite.pool(db), {}) ? |_| Fail("cannot apply message retention")
 		vault = Vault.open!(db, vault_keys) ? |_| Fail("cannot open message vault")
 		site = if local {
@@ -100,7 +113,7 @@ Web :: [].{
 		window = Duration.minutes(15)
 		rules = { global: { max_failures: 50, window }, per_client: On({ max_failures: 10, window }) }
 		var $accounts = []
-		for { name, password } in users {
+		for { name, password } in (if (org.mode == "active") [] else users) {
 			stored = PasswordHash.hash!(password) ? |_| Fail("cannot hash the password of ${name}")
 			account = SignIn.Account.new({ username: name, password: stored })
 			account_auth = Auth.local({ storage: SqliteAuth.storage(db), owner: name, account, session: site.session(), rules }) ? |_| Fail("an account has no name")
@@ -110,7 +123,9 @@ Web :: [].{
 		csrf = { ..Csrf.config(site.session()), exempt: OAuth.csrf_exempt.append("/mcp") }
 		schedules = [{ name: "retention", stage: "retention", every: Duration.minutes(15), input: "" }]
 		runner = Runner.start!({ ..Runner.defaults, every: Duration.seconds(15), schedules }) ? |_| Fail("job runner start failed")
-		Ok({ db, vault, site, csrf, origin, accounts: $accounts, rules, agents, runner, callback })
+		rp = if (local) (Origin.parse("https://localhost") ? |_| Fail("invalid test origin")) else origin
+		identity = { db, origin: rp, session: site.session() }
+		Ok({ db, identity, owner_store, vault, site, csrf, origin, accounts: $accounts, rules, agents, runner, callback })
 	}
 
 	routes = Route.registry(
@@ -152,6 +167,17 @@ agent_endpoint = Route.post("/mcp").handle(|i| Ok(Mailbox.serve!(i.context, i.re
 
 login! : Web.Context, Req => Try(Logins.Login, [NotLoggedIn, Unavailable])
 login! = |ctx, req| {
+	org = Identity.org!(SQLite.pool(ctx.db))?
+	if org.mode == "active" {
+		return Logins.active!(ctx.owner_store, ctx.site.session(), req)
+	}
+	if org.mode == "enrolled" {
+		match Logins.active!(ctx.owner_store, ctx.site.session(), req) {
+			Ok(_) => return Err(NotLoggedIn)
+			Err(Unavailable) => return Err(Unavailable)
+			Err(NotLoggedIn) => {}
+		}
+	}
 	for account in ctx.accounts {
 		match account.auth.verify!(req) {
 			Ok(login) => return Ok(login)
@@ -183,16 +209,25 @@ pages = [
 					return Ok(account.auth.sign_out!(i.request, Res.redirect("/login"))?)
 				}
 			}
-			Ok(Res.redirect("/login"))
+			Ok(Logins.end!(i.context.owner_store, i.context.site.session(), i.request, Res.redirect("/account/login"))?)
 		},
 	),
 	Runner.action(
 		|ctx, job| match job.stage {
-			"retention" => { next: Complete, writes: [Sql(Store.redact_sql)] }
+			"retention" => { next: Complete, writes: [Sql(Store.redact_sql), Sql("DELETE FROM owner_challenges WHERE expires<=unixepoch()*1000")] }
 			"notify" => Events.step!(ctx.db, ctx.callback, job)
 			_ => { next: Fail("unknown job stage"), writes: [] }
 		},
 	),
+	Route.get("/passkeys.js").handle(|_| Ok(Res.text(passkeys_script).with_content_type("text/javascript; charset=utf-8").no_store())),
+	Route.get("/account").handle(|i| account!(i.request, i.context)),
+	Route.get("/account/login").handle(|i| account_login!(i.request, i.context)),
+	Route.post("/account/begin").handle(|i| ceremony!(i.request, i.context)),
+	Route.post("/account/challenge").handle(|i| ceremony!(i.request, i.context)),
+	Route.post("/account/attest").handle(|i| ceremony!(i.request, i.context)),
+	Route.post("/account/verify").handle(|i| ceremony!(i.request, i.context)),
+	Route.post("/account/change").handle(|i| owner_change!(i.request, i.context)),
+	Route.post("/manage/message").handle(signed_in(manage!)),
 	Route.get("/health").handle(
 		|i| {
 			count : I64
@@ -203,7 +238,16 @@ pages = [
 	Route.get("/").handle(signed_in(home!)),
 	Route.get("/security").handle(signed_in(security_page!)),
 	Route.post("/security").handle(signed_in(control!)),
-	Route.get("/login").handle(|i| login_page(i.request, i.context, { status: 200, problem: "" })),
+	Route.get("/login").handle(
+		|i| {
+			org = Identity.org!(SQLite.pool(i.context.db))?
+			if org.mode == "active" {
+				account_login!(i.request, i.context)
+			} else {
+				login_page(i.request, i.context, { status: 200, problem: "" })
+			}
+		},
+	),
 	Route.post("/login").body(Body.form(SignIn.form)).handle(|i| sign_in!(i.request, i.context, i.body.read()?)),
 	Route.get("/oauth/authorize").handle(signed_in(|req, ctx, login| consent_page!(req, ctx, login, ""))),
 	Route.post("/oauth/authorize").handle(signed_in(answer!)),
@@ -218,6 +262,9 @@ signed_in : (Req, Web.Context, Logins.Login => Answer) -> Route.Handler({ params
 signed_in = |next!| |i| match login!(i.context, i.request) {
 	Ok(login) => next!(i.request, i.context, login)
 	Err(NotLoggedIn) => {
+		if i.request.path() == "/" {
+			return account!(i.request, i.context)
+		}
 		target = "/login?${Uri.build_query([("next", i.request.target())])}"
 		url = LocalUrl.parse(target) ?? "/login"
 		if i.request.is_htmx() and i.request.path().starts_with("/manage") {
@@ -230,6 +277,9 @@ signed_in = |next!| |i| match login!(i.context, i.request) {
 
 disconnect! : Req, Web.Context, Logins.Login => Answer
 disconnect! = |req, ctx, login| {
+	if Identity.human(login.owner()) {
+		return Ok(Res.forbidden())
+	}
 	OAuth.disconnect!(ctx.agents, login, req.form()?.get("id") ?? "")?
 	Ok(Res.redirect("/"))
 }
@@ -275,6 +325,10 @@ login_page = |req, ctx, { status, problem }| page(
 
 sign_in! : Req, Web.Context, SignIn.Submitted => Answer
 sign_in! = |req, ctx, submitted| {
+	org = Identity.org!(SQLite.pool(ctx.db))?
+	if org.mode == "active" {
+		return Ok(Res.forbidden())
+	}
 	next = LocalUrl.parse(req.query("next") ?? "/") ?? "/"
 	for account in ctx.accounts {
 		match account.auth.sign_in!(req, submitted, Res.redirect(next))? {
@@ -288,6 +342,9 @@ sign_in! = |req, ctx, submitted| {
 
 home! : Req, Web.Context, Logins.Login => Answer
 home! = |req, ctx, login| {
+	if Identity.human(login.owner()) {
+		return account!(req, ctx)
+	}
 	rows = Store.history!(ctx.db, ctx.vault, login.owner()) ? |_| Unavailable
 	subscriptions = Events.active!(SQLite.pool(ctx.db), login.owner()) ? |_| Unavailable
 	alerts = Security.alerts!(SQLite.pool(ctx.db)) ? |_| Unavailable
@@ -306,11 +363,17 @@ consent_page! = |req, ctx, login, problem| match OAuth.consent!(ctx.agents, req)
 	Err(Refused(reason)) => page(req, ctx, { owner: login.owner(), title: "This agent cannot connect", status: 400 }, |_| [Html.p([], [Html.text(reason)])])
 	Ok(consent) => {
 		pending = Enrollment.pending!(ctx.db, session_digest(req, ctx))?
+		existing : List(Str)
+		existing = if Identity.human(login.owner()) {
+			SQLite.query("SELECT id FROM connections WHERE effective='active' ORDER BY id").all!(SQLite.pool(ctx.db), {}) ? |_| Unavailable
+		} else {
+			[]
+		}
 		page(
 			req,
 			ctx,
 			{ owner: login.owner(), title: "Connect ${consent.client_name()}?", status: if (problem.is_empty()) 200 else 422 },
-			|csrf| Views.approval(csrf, login.owner(), consent, problem, pending),
+			|csrf| Views.approval(csrf, login.owner(), consent, problem, pending, existing),
 		)
 	}
 }
@@ -325,14 +388,16 @@ answer! = |req, ctx, login| match OAuth.consent!(ctx.agents, req) {
 			return Ok(OAuth.deny(ctx.agents, consent))
 		}
 		policy = Security.policy!(SQLite.pool(ctx.db)) ? |_| Unavailable
-		if Security.suspended(policy, login.owner()) {
+		personal = Identity.human(login.owner())
+		if !personal and Security.suspended(policy, login.owner()) {
 			return Ok(Res.forbidden())
 		}
 		chosen = fields.keep_if(|(name, _)| name == "scope").keep_oks(|(_, value)| Scope.parse(value))
 		form = req.form()?
 		raw = form.get("enrollment") ?? ""
 		agent = form.get("agent") ?? ""
-		server = if enroll {
+		operator = Identity.operator(ctx.identity, req, login.owner())?
+		selection = if enroll {
 			session = Session.load(req, ctx.site.session())
 			if session.get("consent") != Ok(Codec.sha256_hex(req.target().to_utf8())) or !chosen.contains("mail:read") or !chosen.contains("mail:write") or consent.scopes().len() != 2 {
 				return Ok(Res.forbidden())
@@ -342,12 +407,18 @@ answer! = |req, ctx, login| match OAuth.consent!(ctx.agents, req) {
 				Err(Invalid) => return Ok(Res.forbidden())
 				Err(Unavailable) => return Err(Unavailable)
 			}
-			oauth(ctx.origin, ctx.db, Enrollment.storage(ctx.db, proof)) ? |_| Unavailable
+			Enrolled(proof)
+		} else if personal {
+			if !raw.is_empty() or agent.is_empty() or Session.load(req, ctx.site.session()).get("consent") != Ok(Codec.sha256_hex(req.target().to_utf8())) {
+				return Ok(Res.forbidden())
+			}
+			Existing(agent)
 		} else if !raw.is_empty() or !agent.is_empty() {
 			return Ok(Res.forbidden())
 		} else {
-			ctx.agents
+			Existing(login.owner())
 		}
+		server = oauth(ctx.origin, ctx.db, Enrollment.storage(ctx.db, operator, selection)) ? |_| Unavailable
 		match OAuth.approve!(server, consent, login, chosen, req) {
 			Ok(res) => Ok(res)
 			Err(NoScopes) => consent_page!(req, ctx, login, "Choose at least one permission, or cancel.")
@@ -362,42 +433,46 @@ security_page! = |req, ctx, login| {
 	conn = SQLite.pool(ctx.db)
 	policy = Security.policy!(conn) ? |_| Unavailable
 	events = Security.recent!(conn) ? |_| Unavailable
-	peer = Security.peer(login.owner()) ? |_| Unavailable
+	peer = if (Identity.human(login.owner())) "" else (Security.peer(login.owner()) ? |_| Unavailable)
 	page(req, ctx, { owner: login.owner(), title: "Relay security", status: 200 }, |csrf| Views.security(csrf, login.owner(), peer, policy, events))
 }
 
 control! : Req, Web.Context, Logins.Login => Answer
 control! = |req, ctx, login| {
 	actor = login.owner()
-	peer = Security.peer(actor) ? |_| Unavailable
-	other = ctx.accounts.find_first(|check| check.name == peer) ? |_| Unavailable
 	form = req.form()?
-	submitted = { username: other.name, password: Password.new(form.get("password") ?? "") }
-	match SignIn.check!(SqliteAuth.throttle(ctx.db), ctx.rules, other.account, req, submitted)? {
-		Match(_) => {}
-		Mismatch => {
-			Security.denied!(ctx.db, actor) ? |_| Unavailable
-			return Ok(Res.forbidden())
-		}
-		Blocked(wait) => return Ok(Res.too_many_requests(wait))
-	}
 	action = form.get("action") ?? ""
-	if action == "activity" or action == "agents" or action == "failures" {
-		config = ctx.site.session()
-		now = req.time() ? |_| Unavailable
-		session = Session.load(req, config).insert("activity_until", (now.to_unix_seconds() + 600).to_str())
-		SQLite.query("INSERT INTO relay_events(actor_kind,actor,event_type,outcome) VALUES('owner',:actor,'activity.opened','allowed')").execute!(
-			SQLite.pool(ctx.db),
-			{ actor: actor },
-		) ? |_| Unavailable
-		redirect = match action {
-			"agents" => Res.redirect("/manage/agents")
-			"failures" => Res.redirect("/manage?kind=problems")
-			_ => Res.redirect("/manage")
+	if !Identity.human(actor) {
+		peer = Security.peer(actor) ? |_| Unavailable
+		other = ctx.accounts.find_first(|check| check.name == peer) ? |_| Unavailable
+		submitted = { username: other.name, password: Password.new(form.get("password") ?? "") }
+		match SignIn.check!(SqliteAuth.throttle(ctx.db), ctx.rules, other.account, req, submitted)? {
+			Match(_) => {}
+			Mismatch => {
+				Security.denied!(ctx.db, actor) ? |_| Unavailable
+				return Ok(Res.forbidden())
+			}
+			Blocked(wait) => return Ok(Res.too_many_requests(wait))
 		}
-		return Session.save(redirect.no_store(), session, config).map_err(|_| Unavailable)
+		if action == "activity" or action == "agents" or action == "failures" {
+			config = ctx.site.session()
+			now = req.time() ? |_| Unavailable
+			session = Session.load(req, config).insert("activity_until", (now.to_unix_seconds() + 600).to_str())
+			SQLite.query("INSERT INTO relay_events(actor_kind,actor,event_type,outcome) VALUES('owner',:actor,'activity.opened','allowed')").execute!(
+				SQLite.pool(ctx.db),
+				{ actor: actor },
+			) ? |_| Unavailable
+			redirect = match action {
+				"agents" => Res.redirect("/manage/agents")
+				"failures" => Res.redirect("/manage?kind=problems")
+				_ => Res.redirect("/manage")
+			}
+			return Session.save(redirect.no_store(), session, config).map_err(|_| Unavailable)
+		}
 	}
-	match Security.change!(ctx.db, actor, action) {
+	op = Identity.operator(ctx.identity, req, actor)?
+	match Security.change!(ctx.db, op, action) {
+		Err(Denied) => Ok(Res.forbidden().no_store())
 		Ok(SessionsRevoked) => Ok(Res.redirect("/login").no_store())
 		Ok(PolicyChanged) => Ok(Res.redirect("/security").no_store())
 		Err(Invalid) => Ok(Res.bad_request("Choose a security action."))
@@ -412,8 +487,8 @@ manage! = |req, ctx, login| {
 	now = req.time() ? |_| Unavailable
 	session = Session.load(req, ctx.site.session())
 	until = I64.from_str(session.get("activity_until") ?? "") ?? 0
-	peer = Security.peer(login.owner()) ? |_| Unavailable
-	if until <= now.to_unix_seconds() {
+	if !Identity.human(login.owner()) and until <= now.to_unix_seconds() {
+		peer = Security.peer(login.owner()) ? |_| Unavailable
 		if req.is_htmx() {
 			return Ok(Htmx.redirect(Res.no_content(), "/manage").no_store())
 		}
@@ -430,7 +505,15 @@ manage! = |req, ctx, login| {
 		"/manage/agents" => directory!(req, ctx, login)
 		"/manage/message" => {
 			trace = req.query("trace") ?? ""
-			found = Store.inspect!(ctx.db, ctx.vault, login.owner(), req.query("id") ?? "", trace) ? |_| Unavailable
+			if Identity.human(login.owner()) and req.method() == GET {
+				return settings(req, ctx, { owner: login.owner(), title: "Message inspector", status: 200 }, OwnerPage.inspect)
+			}
+			operator = Identity.operator(ctx.identity, req, login.owner())?
+			found = match Store.inspect!(ctx.db, ctx.vault, operator, req.query("id") ?? "", trace) {
+				Err(Denied) => return Ok(Res.forbidden().no_store())
+				Err(Storage) => return Err(Unavailable)
+				Ok(value) => value
+			}
 			match found {
 				None => Ok(Res.not_found().no_store())
 				Some(msg) => settings(req, ctx, { owner: login.owner(), title: "Message inspector", status: 200 }, |_| Dashboard.inspect(msg, trace))
@@ -450,7 +533,8 @@ session_digest = |req, ctx| Codec.sha256_hex((Session.load(req, ctx.site.session
 directory! : Req, Web.Context, Logins.Login => Answer
 directory! = |req, ctx, login| {
 	selection = if req.method() == POST {
-		match Registry.change!(ctx.db, { actor: login.owner(), session: session_digest(req, ctx) }, req.form()?) {
+		operator = Identity.operator(ctx.identity, req, login.owner())?
+		match Registry.change!(ctx.db, operator, req.form()?) {
 			Ok(change) if change.secret.is_empty() and !req.is_htmx() => return Ok(Res.redirect(LocalUrl.parse("/manage/agents?id=${change.id}") ?? "/manage/agents").no_store())
 			Ok(change) => change
 			Err(Invalid(reason)) => return settings(req, ctx, { owner: login.owner(), title: "Check agent settings", status: 422 }, |_| [Html.p([], [Html.text(reason)]), Html.a([Attr.href("/manage/agents")], [Html.text("Return to agents")])])
@@ -464,7 +548,13 @@ directory! = |req, ctx, login| {
 		match agents.find_first(|a| a.id == selection.id) {
 			Err(_) => Ok(Res.not_found().no_store())
 			Ok(a) => {
-				res = settings(req, ctx, { owner: login.owner(), title: a.name, status: 200 }, |csrf| AgentsPage.detail(csrf, agents, a, ctx.origin.to_str(), selection.secret))?
+				personal = Identity.human(login.owner())
+				grants = if personal {
+					Registry.grants!(ctx.db, a.id)?
+				} else {
+					[]
+				}
+				res = settings(req, ctx, { owner: login.owner(), title: a.name, status: 200 }, |csrf| AgentsPage.detail(csrf, agents, a, ctx.origin.to_str(), selection.secret, personal, grants))?
 				if req.is_htmx() and req.method() == POST {
 					return Ok(Htmx.replace_url_header(res, "/manage/agents?id=${a.id}"))
 				}
@@ -476,4 +566,145 @@ directory! = |req, ctx, login| {
 	} else {
 		settings(req, ctx, { owner: login.owner(), title: "Agents", status: 200 }, |_| AgentsPage.index(agents))
 	}
+}
+
+account_login! : Req, Web.Context => Answer
+account_login! = |req, ctx| {
+	org = Identity.org!(SQLite.pool(ctx.db))?
+	setup = org.mode == "setup"
+	page(req, ctx, { owner: "", title: if (setup) "Set up your passkey" else "Sign in to Agent Relay", status: 200 }, |csrf| OwnerPage.login(csrf, setup, org.mode == "active"))
+}
+
+account! : Req, Web.Context => Answer
+account! = |req, ctx| {
+	login = match Logins.active!(ctx.owner_store, ctx.site.session(), req) {
+		Ok(verified) => verified
+		Err(Unavailable) => return Err(Unavailable)
+		Err(NotLoggedIn) => return Ok(Res.redirect("/account/login").no_store())
+	}
+	conn = SQLite.pool(ctx.db)
+	org = Identity.org!(conn)?
+	keys = Identity.keys!(conn)?
+	agents = Registry.list!(ctx.db) ? |_| Unavailable
+	grants = Registry.grants!(ctx.db, "")?
+	continuity : OwnerPage.Continuity
+	continuity = SQLite.query("SELECT count(*) AS total,count(g.refreshed) AS refreshed,count(c.id) AS present FROM grant_continuity g LEFT JOIN rook_oauth_connections c ON c.id=g.grant_id").one!(conn, {}) ? |_| Unavailable
+	page(req, ctx, { owner: login.owner(), title: "My agents", status: 200 }, |csrf| OwnerPage.account(csrf, org.mode == "active", agents, keys, continuity, grants))
+}
+
+owner_change! : Req, Web.Context => Answer
+owner_change! = |req, ctx| {
+	login = match Logins.active!(ctx.owner_store, ctx.site.session(), req) {
+		Ok(value) => value
+		Err(NotLoggedIn) => return Ok(Res.forbidden().no_store())
+		Err(Unavailable) => return Err(Unavailable)
+	}
+	fields = req.form()?
+	if fields.get("action") == Ok("switch") and fields.get("saved") != Ok("yes") {
+		return Ok(Res.forbidden().no_store())
+	}
+	op = Identity.operator(ctx.identity, req, login.owner())?
+	match Identity.change!(ctx.db, op, fields.get("action") ?? "", fields.get("target") ?? "", fields.get("agent") ?? "") {
+		Ok(Done) => Ok(Res.redirect("/account").no_store())
+		Ok(Codes(codes)) => show_codes(req, ctx, codes)
+		Err(Denied) => Ok(Res.forbidden().no_store())
+		Err(Unavailable) => Err(Unavailable)
+	}
+}
+
+show_codes : Req, Web.Context, List(Str) -> Answer
+show_codes = |req, ctx, codes| page(req, ctx, { owner: "", title: "Save your recovery codes", status: 200 }, |_| OwnerPage.codes(codes))
+
+# All ceremony routes remain CSRF protected. Limit unauthenticated challenge
+# creation separately from mailbox password guesses.
+ceremony! : Req, Web.Context => Answer
+ceremony! = |req, ctx| {
+	fields = req.form()?
+	purpose = fields.get("_kind") ?? ""
+	if req.path() == "/account/begin" and purpose == "setup" {
+		org = Identity.org!(SQLite.pool(ctx.db))?
+		if org.mode != "setup" {
+			return Ok(Res.forbidden().no_store())
+		}
+		var $valid = True
+		for name in ["dot", "duet"] {
+			mailbox = ctx.accounts.find_first(|a| a.name == name) ? |_| Unavailable
+			submitted = { username: name, password: Password.new(fields.get(name) ?? "") }
+			match SignIn.check!(SqliteAuth.throttle(ctx.db), ctx.rules, mailbox.account, req, submitted)? {
+				Mismatch => {
+					$valid = False
+				}
+				Blocked(wait) => return Ok(Res.too_many_requests(wait))
+				Match(_) => {}
+			}
+		}
+		if !$valid {
+			Security.denied!(ctx.db, "unknown") ? |_| Unavailable
+			return Ok(Res.forbidden().no_store())
+		}
+	}
+	store = SqliteAuth.throttle(ctx.db)
+	if req.path() == "/account/begin" {
+		starts = Throttle.Limits.new(Throttle.per_account("passkey-starts", { max_failures: 120, window: Duration.minutes(15) }), [])
+		match Throttle.begin!(store, starts, req.time() ? |_| Unavailable)? {
+			Blocked(wait) => return Ok(Res.too_many_requests(wait))
+			Allowed(slot) => Throttle.finish!(store, slot, Charged)?
+		}
+	}
+	limits = Throttle.Limits.new(Throttle.per_account("passkey-attempts", { max_failures: 50, window: Duration.minutes(15) }), [])
+	attempt = match Throttle.begin!(store, limits, req.time() ? |_| Unavailable)? {
+		Blocked(wait) => return Ok(Res.too_many_requests(wait))
+		Allowed(value) => value
+	}
+	result = ceremony_response!(req, ctx, purpose, fields)
+	match result {
+		Err(Denied) => {
+			Throttle.finish!(store, attempt, Charged)?
+			Ok(Res.forbidden().no_store())
+		}
+		Err(Unavailable) => {
+			Throttle.finish!(store, attempt, Cancelled)?
+			Err(Unavailable)
+		}
+		Ok(Codes(codes)) => {
+			Throttle.finish!(store, attempt, Succeeded)?
+			show_codes(req, ctx, codes)
+		}
+		Ok(SignedIn(res)) => {
+			Throttle.finish!(store, attempt, Succeeded)?
+			Ok(res)
+		}
+		Ok(Added) => {
+			Throttle.finish!(store, attempt, Succeeded)?
+			Ok(Res.redirect("/account").no_store())
+		}
+		Ok(Pending(data)) => {
+			Throttle.finish!(store, attempt, Cancelled)?
+			Ok(Res.text(data).with_content_type("application/json").no_store())
+		}
+	}
+}
+
+ceremony_response! : Req, Web.Context, Str, Dict(Str, Str) => Try([Pending(Str), SignedIn(Res), Added, Codes(List(Str))], Identity.Error)
+ceremony_response! = |req, ctx, purpose, fields| {
+	if req.path() == "/account/verify" {
+		return match Identity.finish!(ctx.identity, req)? {
+			SignedIn(r) => Ok(SignedIn(r))
+			Added => Ok(Added)
+			Codes(codes) => Ok(Codes(codes))
+		}
+	}
+	if req.path() == "/account/attest" {
+		return Ok(Pending(Identity.attest!(ctx.identity, req)?))
+	}
+	actor = if req.path() == "/account/challenge" or purpose == "add" {
+		user = Logins.active!(ctx.owner_store, ctx.site.session(), req) ? |_| Denied
+		user.owner()
+	} else {
+		""
+	}
+	if req.path() == "/account/challenge" {
+		return Ok(Pending(Identity.confirm!(ctx.identity, req, actor)?))
+	}
+	Ok(Pending(Identity.begin!(ctx.identity, req, purpose, actor, fields.get("code") ?? "")?))
 }

@@ -1,6 +1,6 @@
 # Relay activity
 
-Sign in at the mailbox console and follow **Activity** to `/manage`. Confirm the other mailbox password in the browser. A successful check elevates this verified login for ten minutes. Refreshing does not extend that window. Signing out or revoking all sessions invalidates access. Agent OAuth tokens cannot open the dashboard. Keep passwords and screen contents out of agent context.
+Open `/account`, sign in with your passkey and choose **Activity**. A fresh confirmation is required to reveal a retained message. Before the [owner switch](identity-migration.md) the existing mailbox login and ten-minute elevation still apply. Signing out or revoking all sessions invalidates access. Agent OAuth tokens cannot open the dashboard.
 
 ## Read a trace
 
