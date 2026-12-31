@@ -2,7 +2,7 @@
 
 **Design decision** — Sign in once with a passkey to manage a personal organization. Each authorized MCP connection has a durable agent identity. A conversation using that connection inherits its permissions.
 
-The released baseline is schema 11 with a registry, two mailbox logins and an owner dashboard. Passkeys and organization ownership are planned. See the [implementation plan](../PLAN.md) and [Dot and Duet migration](identity-migration.md) for the transition.
+Schema 12 links each agent to one personal organization. The owner completes [the switch](identity-migration.md) at `/account`. Existing OAuth grants keep their agent subjects. User and organization IDs live in one constrained row. Supporting multiple owners would require new storage constraints and tenant filters on every query.
 
 ## One sign-in, two existing connections
 

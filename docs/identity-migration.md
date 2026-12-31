@@ -1,13 +1,13 @@
 # Migrating Dot and Duet to passkey administration
 
-**Planned work from schema 11.** Start with the [identity model](architecture.md#one-sign-in-two-existing-connections). The owner signs in once to manage the existing OpenAI and Anthropic connections. Clients keep their current MCP setup, OAuth authorizations, mailboxes and delivery paths. No passkey has been enrolled by this plan.
+**Schema 12.** [The identity model](architecture.md#one-sign-in-two-existing-connections) gives the owner one human sign-in and retains each existing agent connection. Deploying the migration does not enroll a passkey or switch off the old credentials.
 
 ## What changes for the owner
 
-1. Open the relay on its current HTTPS hostname. Verify both existing mailbox passwords once to claim the personal organization. No credentials belong in chat.
-2. Register a passkey, sign in with it in a fresh browser session and save recovery codes offline. Add a second passkey where possible.
+1. Open `/account` on the current HTTPS hostname in a recent browser with passkey support. Verify both existing mailbox passwords once to claim the personal organization. No credentials belong in chat.
+2. Create a passkey and use it again to verify possession. Save the four recovery codes offline before continuing. Sign in with the passkey to review your account.
 3. Review **My agents**. Confirm which grants belong to Dot and Duet, their permissions, subscriptions and any existing restrictions. Flag discrepancies before switching.
-4. Confirm the switch with the passkey. Use it for future administrative access and sensitive changes. Existing ChatGPT and Claude connections should continue without a new consent prompt. A new chat requires no enrollment.
+4. Choose **Confirm and switch** and verify with the passkey. Add a second passkey where possible. Use it for future administrative access and sensitive changes. Existing ChatGPT and Claude connections should continue without a new consent prompt. A new chat requires no enrollment.
 
 A lost, expired or previously revoked grant cannot be revived by migration. If a provider requires new authorization, handle only that connection through the [exception process](#when-a-client-requires-new-authorization). Grant expiry is independent of owner migration. Check the remaining lifetime before scheduling the switch and leave time for normal refresh. Keep the migration open until the owner has evidence for both connections.
 
@@ -25,55 +25,29 @@ A lost, expired or previously revoked grant cannot be revived by migration. If a
 
 ## Staged implementation
 
-Ship each stage as a separately reviewable change. Keep schema support, owner activation and credential removal independently testable. Use one Roc service and the existing SQLite volume. All version numbers after 11 are provisional until the release history is checked.
-
 ### 1. Freeze the current contract
 
-- Record the deployed revision and applied migration statements. Build the previous binary from that revision. Schema 11 at `e55e2b4` is the reference fixture. Extend [the upgrade harness](../tests/smoke.py) first. Its release version skips the rollback exercise for versions outside 9 and 10. Require a positive assertion that the v11 path ran.
-- Build synthetic fixtures for both mailboxes, a third registered connection, multiple grants for one mailbox, different scopes, an unused authorization code, a replaced refresh token, a suspended mailbox, a pending claim, a redacted message, a live signed callback and a queued retry. Include a polling-only connection.
-- Capture authorized tool lists, arguments, response shapes, discovery metadata and policy outcomes. Include the seven original tools and the route-dependent discovery and handoff tools. Test access and refresh before upgrade. For a live rollout collect only redacted counts, health and operational evidence. Never export credentials or database contents into a report.
-
-**Exit** — The previous binary passes the reference exchange. The test fails on a changed identity, missing subscription, broadened permission or skipped migration.
+Use the [release rehearsal](development.md#rehearse-migration-12) with schema 11 at `e55e2b4`. Preserve the original tool lists, scopes, authorization codes, encrypted bodies, routes, callbacks and receipts. The tests intentionally fail on an unexpected schema or skipped upgrade.
 
 ### 2. Add ownership without changing access
 
-Append a migration in [Web.init!](../Web.roc). Preserve applied migrations 1–11 byte for byte. The local password-based account draft is superseded. Skip that draft when upgrading the released service. If a database already records a draft migration, verify its exact lineage and use an explicit forward migration or stop. Never reuse an applied number for different SQL.
+[Migration 12](../IdentitySchema.roc) runs after the immutable statements for versions 1–11. A single constrained `organization` row stores a random organization ID, a separate owner handle, mode and policy revision. The `organization_agents` table associates each existing registry row with that organization. A trigger assigns new registrations. The `connections` view combines lifecycle state, compatibility settings and effective restrictions. Shared organizations and cross-owner routing are deferred.
 
-| Proposed storage | Constraint |
-| --- | --- |
-| `users`, `organizations` | Create one unclaimed organization with an opaque ID. Atomically bind its single owner on successful setup. Store a durable access mode and revision. |
-| `organization_agents` | Unique agent foreign key, organization foreign key and connection policy. Backfill every known registry row exactly once, including disabled and testing rows. Require the verified organization on all future inserts. |
-| `passkeys`, `passkey_challenges`, `recovery_codes` | Unique credential IDs, user references, opaque verifier state and revocation. Store purpose, binding digest, deadline and expected action for pending challenges. Store only recovery code digests. |
-| Connection settings | Persist peer response format, permitted subscription behavior and suspension semantics as data. Keep compatibility independent of provider names. |
-
-Join each existing `rook_oauth_connections.owner` to exactly one `agents.id` and organization. A registry entry may have zero or several authorizations. Validate each grant and subscription separately. A missing, duplicate or conflicting mapping blocks activation. Never infer ownership from a provider label or external ID. Keep unrecognized grants denied.
-
-Prepare a schema-compatible fallback build before enabling owner access. Compare the proposed decisions with the current ones on each fixture. During the transition, cover new grants through their existing owner reference and create an ownership link in the same transaction as each new registration. Reconcile again under the switch transaction to catch concurrent changes.
-
-[The current refresh trigger](../Journal.roc) records the mailbox only. For migration evidence, track a grant-specific last refresh time in a private local table keyed by grant ID, updated transactionally on token rotation. Compare the original grant mapping and before/after timestamps locally. Expose only a continuity result per connection, never token digests or raw grant IDs. Do not fabricate evidence for prior refreshes.
-
-**Exit** — Compare old and new results for both connections individually. The counts, bindings, restrictions, unchanged ciphertext and receipts agree. Roll back an injected mid-migration failure and retry cleanly.
+Each OAuth grant still belongs to the agent named by its original `owner`. The switch fails closed for unmapped agents, grants and subscriptions. `grant_continuity` tracks refresh timestamps for original grants, updated on access rotation. **My agents** shows remaining original grants and refresh counts. Expand **Review permissions and grant expiry** to compare client, agent, scopes, expiry and observed refresh times. An absent timestamp gives no evidence of renewal.
 
 ### 3. Build passkey sign-in and recovery
 
-The [pinned packages](../main.roc) include [Rook Auth 0.3.1](https://github.com/dangdennis/rook/tree/rook-auth-0.3.1/libraries/rook-auth). Use `auth.Passkeys` and `pf.WebAuthn` for registration and assertion verification. `Logins.start!` currently requires `PasswordHash.Verified`. Add a small upstream Rook API that issues a session from a verified passkey proof bound to its user. Preserve the password API for transition. Pin and test the compatible release. Never manufacture a password proof or accept a client-supplied user ID as verification.
+[Identity](../Identity.roc) uses the pinned Rook Auth 0.3.1 passkey API and the linked WebAuthn host. Only the configured HTTPS origin is trusted. The local browser test uses a virtual authenticator on an intercepted HTTPS localhost origin. [The browser bridge](../assets/passkeys.js) requires native WebAuthn JSON support.
 
-- Bind the relying party to the [existing HTTPS origin](architecture.md#human-access). Use a trusted test HTTPS origin and virtual authenticator locally. Rook rejects a plain HTTP origin for passkeys. Keep the HTMX shell and self-host the small browser script for credential creation and assertion. Check registration payloads against the current 16 KiB request limit before rollout.
-- Verify both mailbox passwords with the existing throttles, CSRF and origin checks. Bind setup to a short-lived browser session. For an empty installation use a private single-use setup secret supplied by the operator. No open first-visitor signup.
-- Store pending state server-side. Require user verification, the right browser binding, purpose and owner, and Rook's three-minute deadline. Look up the saved credential by ID. Consume the challenge and persist the credential or counter update together. Only one claim can win. Verify a fresh assertion before granting administrative access. Rotate the browser session after verification and recheck account status on every request.
-- Support multiple passkeys, one-time recovery codes shown once and a tested loss-of-device flow. A recovery code opens only a rate-limited re-enrollment session. Prevent removal of the last usable passkey outside recovery. Require new passkey registration and a successful assertion, replace recovery codes and invalidate old sessions and lost credentials. Never restore password login through recovery.
-- Require a fresh assertion for the [listed sensitive actions](architecture.md#human-access). Bind it to the exact change, version and current session. Revalidate and consume once under the operation's write lock. Expire or invalidate proofs on logout, policy change or revocation. Audit outcome and target without credential material.
+Both configured mailbox passwords are required to bootstrap even a new installation. Sign-in throttles, CSRF checks and a rate limit protect the ceremony. Challenges live in SQLite for three minutes, bound to the browser, purpose and revision. Registration is provisional until a successful assertion with the new key. The relay stores public credential records and recovery code digests. Use **Lost your passkey?** on the login page to replace all previous keys and codes and revoke browser sessions. A recovery code alone cannot start an owner session. Losing all keys and codes prevents normal recovery.
 
-**Exit** — Test wrong origins and relying parties, expired and replayed challenges, two racing claims, swapped sessions, unverified assertions, CSRF, stale confirmations, recovery races and throttle behavior with and without a trusted proxy. Verify sign-in after restart and recovery with the first authenticator unavailable.
+Rook’s `Logins.start!` requires a password proof in this pinned release. The small `establish!` adapter writes Rook’s session digest and expiry in the same transaction as successful passkey verification, credential update and challenge consumption. Rook signs the rotated cookie and verifies and ends sessions. Review this bridge when upgrading Rook. A future upstream API should accept a verified passkey and participate in the current transaction.
 
 ### 4. Move administration and consent
 
-- Route sign-in to **My agents**. Scope [Web](../Web.roc), [Registry](../Registry.roc), [AgentsPage](../AgentsPage.roc), dashboard queries, inspector, enrollment, security controls and live updates to the verified owner and organization. A browser session cannot call MCP. A bearer token cannot access management. A direct URL, stale HTMX request or open event stream cannot bypass revocation.
-- Rook OAuth normally derives the code owner from the browser login. Extend the existing [one-use enrollment writer](../Enrollment.roc) so every owner approval resolves an explicitly selected connection within the organization. Recheck the session, target, consent request, client, redirect, PKCE, resource, scopes and confirmation. Consume the enrollment and store the code atomically. Remove the direct mailbox approval branch at cutover. No code may name a human as its MCP subject.
-- Allow explicit reauthorization of an existing connection with fresh confirmation. Preserve requested scope limits. Distinguish this from a new installation in testing. Scope grant listing and disconnect operations by organization, selected agent and grant. Rook's browser-owner helpers alone would target the human.
-- Bind each newly registered connection to the organization, default to no peers, and keep the isolated [probe](../Probe.roc) before activation. Two setups with the same provider or account hint remain separate. Repeated sessions on one authorization share its mailbox and limits.
+[Web](../Web.roc) checks the personal owner on every management page, HTMX fragment and live refresh after activation. An agent bearer cannot open the dashboard. The [action rules](architecture.md#human-access) distinguish immediate containment from sensitive changes. The server rechecks the current session and revision and consumes the exact operation’s proof with the effect.
 
-**Exit** — A synthetic second organization cannot enumerate, inspect or change the first. Race consent with suspension, logout and revocation. Confirm the resulting MCP subject, scope and isolation. An owner can contain a compromised agent even if another passkey prompt fails.
+[Enrollment](../Enrollment.roc) issues a code only for a chosen active connection or a pending installation with its one-use code. Rook verifies client, redirect, PKCE, resource and requested scopes. The human account never becomes an MCP subject. Each new connection goes through the [isolated probe](../Probe.roc) before activation. Sharing an existing grant shares that agent’s permissions and inbox.
 
 ### 5. Retire the special cases
 
@@ -91,13 +65,13 @@ Preserve behavior through data-driven compatibility settings. Keep historical sc
 
 ### 6. Switch and verify
 
-Use a persistent organization state machine. In **unclaimed**, only the existing controls and protected bootstrap work. In **enrolled**, the owner can verify directory access and recovery while the old policy remains authoritative. In **passkey only**, all administrative entry points require the new owner session. Each transition checks the previous state and revision. Missing state after migration is an error. Neither a restart nor restoring the password variables can reopen setup.
+Use a persistent organization state machine. In **setup**, only the existing controls and protected bootstrap work. In **enrolled**, the owner can verify directory access and recovery while the old policy remains authoritative. In **active**, all administrative entry points require the new owner session. Each transition checks the previous state and revision. Missing state after migration is an error. Neither a restart nor restoring the password variables can reopen setup.
 
 1. Run the [release rehearsal](#rehearsal-and-rollback), verify the fallback and take a fresh consistent Railway volume backup with matching keys. Allow for the usual single-replica restart. Check the existing origin, discovery, database integrity and available WAL space.
 2. Verify the enrolled passkey from a fresh session and confirm recovery readiness. Compare old and new policy decisions for Dot, then Duet, while existing clients keep using their grants. Resolve any differences before proceeding.
 3. Require a fresh owner assertion. Briefly serialize administrative changes. Drain or expire pending legacy consent and enrollment flows. Preserve already issued, valid OAuth codes under their original constraints. Under one write lock recheck ownership, mappings, policy and recovery readiness, commit passkey-only mode, retire old browser sessions and elevations, and record the switch. Reject stale in-flight legacy approvals. Do not revoke machine grants.
 4. Run the [non-destructive validation](platform-validation.md#connection-migration-checks) separately for Dot and Duet. Include normal token renewal, an authorized synthetic exchange, response replay, polling and applicable callback evidence. Observe actual provider refresh or mark it pending. Do not infer renewal from an unexpired token.
-5. After both pass, remove mailbox login and password configuration requirements from startup, local setup, fixtures and operating guides. Remove `DOT_PASSWORD` and `DUET_PASSWORD` from the deployment only after a tested fallback can boot without them. Keep unrelated vault, session and webhook keys unchanged. Restart and repeat the ownership, access and delivery checks.
+5. After both pass, remove `DOT_PASSWORD` and `DUET_PASSWORD` from the deployment only after a tested fallback can boot without them. Keep unrelated vault, session and webhook keys unchanged. Restart and repeat the ownership, access and delivery checks.
 
 **Complete** — Both existing agents are managed from one human account without password fallback or runtime name-based privileges. Old cookies and mailbox passwords cannot administer or authorize a client. Original valid grants still work within their original lifetime and scopes. New connections follow the same management path. Record any explicit exception and its evidence.
 
@@ -107,7 +81,7 @@ If a grant is missing, expired or compromised, diagnose that grant separately. N
 
 ## Rehearsal and rollback
 
-Use [the pinned local checks](development.md#edit-and-verify) and `RELAY_PREVIOUS_BIN` plus `RELAY_FALLBACK_BIN` against temporary SQLite copies. Run a fresh install, an upgrade from the actual prior release, a schema-aware fallback with continued writes, re-upgrade and isolated snapshot recovery. Inject interruption, an incompatible schema, concurrent refresh, code exchange, delayed callback and a crash after commit. Verify decryption, replay without duplicate effects, one winner for racing claims, stable event IDs, unchanged expiry, redaction, audit privacy and foreign keys.
+Use [the pinned local checks](development.md#edit-and-verify) and `RELAY_PREVIOUS_BIN` plus `RELAY_FALLBACK_BIN` against temporary SQLite copies. Run a fresh install, an upgrade from the actual prior release, a schema-aware fallback with continued writes, re-upgrade and isolated snapshot recovery. Exercise an incompatible schema, code exchange, delayed callback and a crash after commit. Verify decryption, replay without duplicate effects, one winner for racing claims, stable event IDs, unchanged expiry, redaction, audit privacy and foreign keys.
 
 | Failure point | Safe response |
 | --- | --- |

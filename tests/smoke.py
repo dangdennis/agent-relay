@@ -216,6 +216,33 @@ def check_access():
     return cid, creds, dot, duet
 
 
+def check_owner_setup(dot):
+    """Access tokens and a single correct mailbox password grant no owner access."""
+    http("/account", token=dot, status=(303,))
+    page, cookie = http("/account/login")
+    assert "Set up your passkey" in page and "/passkeys.js" in page
+    form = dict(_csrf=csrf(page), _kind="setup", dot=env["DOT_PASSWORD"], duet="wrong")
+    for path, fields in [
+        ("/account/change", dict(action="switch", saved="yes")),
+        ("/account/challenge", dict(_target="/security")),
+        ("/account/begin", dict(_kind="login")),
+        ("/account/begin", dict(_kind="recover", code="invalid")),
+        ("/account/begin", form),
+    ]:
+        http(path, dict({"_csrf": form["_csrf"]}, **fields), form=True, cookie=cookie, status=(403,))
+    form.update(duet=env["DUET_PASSWORD"])
+    first = json.loads(http("/account/begin", form, form=True, cookie=cookie)[0])
+    assert first["publicKey"]["rp"]["id"] == "localhost"
+    fake = dict(_csrf=form["_csrf"], _ceremony=first["ceremony"], _assertion="{}")
+    http("/account/verify", fake, form=True, cookie=cookie, status=(403,))
+    http("/account/attest", fake, form=True, cookie=cookie, status=(403,))
+    with database() as db:
+        assert db.execute("SELECT mode FROM organization").fetchone() == ("setup",)
+        assert db.execute("SELECT count(*) FROM owner_passkeys").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM owner_recovery").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM organization_agents").fetchone() == (2,)
+
+
 def check_mailbox_contract(binary):
     """Freeze the existing MCP contract without requiring a third login."""
     with running(binary):
@@ -229,6 +256,7 @@ def check_mailbox_contract(binary):
 
         dot = authorize("dot")[1]["access_token"]
         duet = authorize("duet")[1]["access_token"]
+        check_owner_setup(dot)
         fields = {
             "list_agents": set(),
             "list_inbox": set(),
@@ -1394,11 +1422,15 @@ def check_registry(binary, fixture):
 def check_rollback(previous, binary, fallback, work):
     """Exercise a real older executable only when explicitly provided."""
     send = dict(recipient="duet", key="upgrade", body="Before migration")
+    # Optional reference build uses the same loopback callback adapter as the suite.
+    callbacks = os.environ.get("RELAY_PREVIOUS_FIXTURE_BIN")
     with running(previous, crash=True):
         cid, tokens = authorize("dot")
         dot = tokens["access_token"]
         duet = authorize("duet")[1]["access_token"]
         root = call(dot, "send_message", **send)
+        read = authorize("dot", ("mail:read",))[1]["access_token"]
+        pending = authorize("duet", exchange=False)
         with database() as db:
             version = db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0]
             if version < 9:
@@ -1413,6 +1445,11 @@ def check_rollback(previous, binary, fallback, work):
             with closing(sqlite3.connect(work / "snapshot.sqlite3")) as copy:
                 db.backup(copy)
 
+    if callbacks:
+        with running(callbacks), database() as db:
+            sub, sid = subscribe(duet)
+            saved = db.execute("SELECT * FROM subscriptions").fetchall()
+            assert len(saved) == 1
     # A late DDL conflict must roll back all objects in the failing migration.
     conflict, first = {9: ("relay_threads", "relay_events"), 10: ("agent_routes", "agents"),
                        11: ("grant_continuity", "organization")}[version]
@@ -1428,6 +1465,11 @@ def check_rollback(previous, binary, fallback, work):
         assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (12,)
         assert db.execute("SELECT * FROM rook_oauth_connections ORDER BY id").fetchall() == grants
         assert db.execute("SELECT count(*) FROM grant_continuity").fetchone() == (len(grants),)
+        if callbacks:
+            assert db.execute("SELECT * FROM subscriptions").fetchall() == saved
+        assert call(read, "send_message", **send) is None
+        new = json.loads(http("/oauth/token", pending, form=True)[0])
+        assert call(new["access_token"], "list_agents") == {"self": "duet", "peer": "dot"}
         trace, source = db.execute(
             "SELECT trace_id,source FROM relay_events WHERE message_id=?", (root["id"],)
         ).fetchone()
@@ -1460,7 +1502,12 @@ def check_rollback(previous, binary, fallback, work):
         assert {r[0] for r in db.execute("SELECT id FROM connections")} == expected
         assert db.execute("SELECT * FROM agent_routes ORDER BY sender").fetchall() == [("dot", "duet"), ("duet", "dot")]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-    print(f"PASS schema {version} to 12, original grants, refresh and fallback")
+    if callbacks:
+        with running(work / "smoke"):
+            assert rpc(duet, "events/subscribe", sub)["result"]["id"] == sid
+            check_delivery(dot, sid)
+        print("PASS upgrade retained the signed callback, subscription ID and renewal")
+    print(f"PASS schema {version} to 12, original grants, scopes, pending code, refresh and fallback")
     # A pre-upgrade snapshot is the only safe way back to the old schema.
     with running(previous, RELAY_DB=str(work / "snapshot.sqlite3")):
         assert call(restored_dot, "send_message", **send) == root

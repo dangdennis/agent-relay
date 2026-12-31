@@ -59,12 +59,7 @@ Identity :: [].{
 			return Err(Denied)
 		}
 		if sensitive {
-			challenge = take!(conn, op.proof, org)?
-			if challenge.purpose != "confirm" or challenge.reference != op.intent {
-				return Err(Denied)
-			}
-			verify!(conn, org, op.proof, challenge)?
-			audit!(conn, org.owner, "passkey.confirmed")?
+			confirmed!(conn, org, op)?
 		}
 		Ok({})
 	}
@@ -194,11 +189,7 @@ Identity :: [].{
 				if org.mode != "enrolled" {
 					return Err(Denied)
 				}
-				check = take!(conn, op.proof, org)?
-				if check.purpose != "confirm" or check.reference != op.intent {
-					return Err(Denied)
-				}
-				verify!(conn, org, op.proof, check)?
+				confirmed!(conn, org, op)?
 				ready : I64
 				ready = SQLite.query(ready_sql).one!(conn, {}) ? |_| Unavailable
 				if ready != 1 {
@@ -282,6 +273,17 @@ take! = |conn, proof, org| {
 
 answer : Identity.Proof, Challenge -> Passkeys.Answer
 answer = |proof, c| { pending: { id: c.id, binding_digest: c.binding, challenge_digest: c.challenge, state: c.state, expires_ms: c.expires }, binding: proof.binding, now: proof.now, response: proof.response }
+
+confirmed! : SQLite.Connection, Identity.Org, Identity.Operator => Try({}, Identity.Error)
+confirmed! = |conn, org, op| {
+	challenge = take!(conn, op.proof, org)?
+	if challenge.purpose != "confirm" or challenge.reference != op.intent {
+		return Err(Denied)
+	}
+	verify!(conn, org, op.proof, challenge)?
+	audit!(conn, org.owner, "passkey.confirmed")?
+	Ok({})
+}
 
 verify! : SQLite.Connection, Identity.Org, Identity.Proof, Challenge => Try({}, Identity.Error)
 verify! = |conn, org, proof, c| {

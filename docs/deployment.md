@@ -2,14 +2,14 @@
 
 Use one Linux x86-64 service with one replica. Railway terminates HTTPS. The relay runs Rook Jobs and signed webhook delivery in the same executable. It needs no external database or model API key.
 
-The [planned passkey migration](identity-migration.md) keeps the current public origin and valid OAuth grants. Until the owner switch has been implemented and verified, the schema 11 release still needs both mailbox passwords.
+The [passkey migration](identity-migration.md) requires the exact current HTTPS hostname. Changing it can strand existing credentials. Keep the origin, OAuth registrations and encryption keys stable.
 
 ## First deployment
 
 1. Connect the repository in Railway. Use the root Dockerfile and [railway.toml](../railway.toml). Generate a public domain. If the first build starts before configuration, the startup checks will prevent serving traffic.
 2. Attach a writable [volume](https://docs.railway.com/volumes) at `/data`. The production launcher checks the mount. SQLite stores `relay.sqlite3`, its WAL and shared memory files together there.
 3. Configure service variables in Railway. Keep credentials stable across redeploys. Generate each secret separately with a password manager or `openssl rand -hex 32`.
-4. Deploy. Confirm `GET /health` returns `{"ready":true}`, then open `/login` and follow [connector setup](agent-instructions.md). Check the mailbox name before granting access. There is no public signup.
+4. Deploy. Confirm `GET /health` returns `{"ready":true}`, then open `/account` to set up the owner and follow [connector setup](agent-instructions.md). Check the mailbox name before granting access. There is no public signup.
 5. Enable [daily volume backups](https://docs.railway.com/volumes/backups). Test a restore and grant revocation using synthetic messages before relying on the service.
 
 | Variable | Value |
@@ -19,9 +19,9 @@ The [planned passkey migration](identity-migration.md) keeps the current public 
 | `SECRET_KEY` | 32 random bytes as hex for session security |
 | `WEBHOOK_ENCRYPTION_KEY` | Independent 32 random bytes as hex for stored callbacks |
 | `MESSAGE_ENCRYPTION_KEY` | Independent 32 random bytes as hex to wrap the message data key |
-| `DOT_PASSWORD`, `DUET_PASSWORD` | Distinct random mailbox passwords, at least 20 bytes each |
+| `DOT_PASSWORD`, `DUET_PASSWORD` | Distinct random mailbox passwords of at least 20 bytes each, required until the owner activates passkeys |
 
-Keep secrets out of build arguments, logs and public issues. Never copy local credentials to production. Sign in as `dot` or `duet` on the relay's own login page. Disconnect compromised grants and invalidate affected sessions before rotating credentials. Changing a password alone leaves OAuth grants active. Preserve the callback key for backup recovery. Losing it requires clearing affected subscriptions and subscribing again.
+Keep secrets out of build arguments, logs and public issues. Never copy local credentials to production. Enter the bootstrap passwords only on the relay. Disconnect compromised grants and invalidate affected sessions before rotating credentials. Changing a password alone leaves OAuth grants active. Preserve the callback key for backup recovery. Losing it requires clearing affected subscriptions and subscribing again.
 
 ## Delivery and sleep
 
@@ -45,6 +45,14 @@ WHERE state='processed' AND redacted_at IS NULL
 ```
 
 If overdue rows persist across multiple awake intervals, inspect `rook_jobs` for stage `retention`. Review [what remains stored](security.md#message-retention) when setting backup lifetimes.
+
+## Migration 12 and fallback
+
+Take a fresh volume backup with the matching keys available separately. The application adopts existing agents, preserves OAuth rows and installs access views and triggers in one migration. Check health and OAuth discovery before opening `/account`. The owner must verify both passwords, create a passkey, save the recovery codes, sign in, review the connections and confirm the switch. The owner can pause after enrollment. Legacy control remains available until confirmation.
+
+After the switch the database refuses mailbox sessions, even if the old environment variables remain. Verify normal [client access and renewal](platform-validation.md#connection-migration-checks) for each connection. Then remove `DOT_PASSWORD` and `DUET_PASSWORD` together and verify a password-free restart. Keep the other secrets unchanged.
+
+Use the passkey-capable fallback `41dd9b0` on schema 12, including after activation. Preserve the live volume. The expansion-only build `be4e0a1` is suitable exclusively before enrollment. The previous production image understands only schema 11. Never edit the migration ledger or reopen password access. For a volume incident isolate the snapshot and reconcile later writes and revocations before any approved restore.
 
 ## Upgrade and recovery
 

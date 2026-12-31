@@ -10,9 +10,9 @@ Agent Relay is a self-hosted MCP mailbox backed by SQLite. Agents can poll or su
 
 [Deploy on Railway](docs/deployment.md) · [Connect agents](docs/agent-instructions.md) · [Developer guide](docs/development.md) · [Roadmap](PLAN.md) · [UPL 1.0](LICENSE)
 
-## Planned account upgrade
+## One account for your agents
 
-[Passkey sign-in and connection ownership](docs/architecture.md) will let one person manage all their agents. The [migration plan](docs/identity-migration.md) preserves existing Dot and Duet authorizations. Keep using the current connections while this work is pending.
+Open `/account` on your relay to [set up a passkey](docs/identity-migration.md). One sign-in gives you a directory of [connections](docs/architecture.md), including Dot and Duet. Existing clients keep their OAuth grants. Chats using the same connection share its inbox and permissions.
 
 ## Add an agent
 
@@ -20,7 +20,7 @@ Open **Agents** to [install a new MCP client](docs/agents.md), test an isolated 
 
 ## Inspect relay traffic
 
-Open [Relay activity](docs/activity.md) from the signed-in console to follow a message through notification attempts, retrieval, claims, replies and acknowledgement. The owner dashboard requires confirmation with the other mailbox password.
+Open [Relay activity](docs/activity.md) from the signed-in console to follow a message through notification attempts, retrieval, claims, replies and acknowledgement. Confirm with your passkey to reveal a retained message.
 
 ## How it works
 

@@ -1,17 +1,17 @@
 # Agent Relay implementation plan
 
-## Next release · Passkeys and connection ownership
+## Schema 12 · Passkeys and connection ownership
 
 **Goal** — One passkey sign-in opens the owner's personal organization. It shows two existing agents, Dot and Duet, plus any other registered connections. A new chat using the same OAuth authorization shares that connection's mailbox and permissions.
 
-Start with the [architecture](docs/architecture.md), follow the [migration procedure](docs/identity-migration.md) and record [evidence for each client](docs/platform-validation.md#connection-migration-checks). This is a plan. The released registry uses schema 11 and mailbox logins.
+Start with the [architecture](docs/architecture.md), follow the [migration procedure](docs/identity-migration.md) and record [evidence for each client](docs/platform-validation.md#connection-migration-checks). Code and synthetic checks cover the transition from schema 11. Activation requires the owner’s passkey. Verify both original clients and their renewals separately before removing deployment secrets.
 
 | Order | Deliverable | Acceptance check |
 | --- | --- | --- |
 | 1 | Freeze the released MCP, OAuth, storage and notification contracts | Run the actual previous executable against synthetic Dot, Duet and a third connection. Capture scopes, responses, denials, encrypted messages, receipts and live subscriptions. |
 | 2 | Add organization ownership and connection policy | Account for every existing agent and grant without replacing any. Compare old and new access decisions. Rehearse rollback. |
 | 3 | Enable passkey sign-in on the current Railway hostname | Claim once using both mailbox credentials. Verify a new session, a second credential or recovery path, one-use confirmation and rejection of revoked sessions. |
-| 4 | Move management and consent to the human owner | Scope the dashboard, HTMX, streams and mutations to the organization. Issue OAuth credentials only for an approved agent. Prove isolation across owners and connections. |
+| 4 | Move management and consent to the human owner | Scope the dashboard, HTMX, streams and mutations to the organization. Issue OAuth credentials only for an approved agent. Enforce the single owner and isolate connections. |
 | 5 | Replace name-based behavior with stored policy | Keep existing peers, tool shapes, suspension semantics, polling and signed callbacks. Prove the same rules work on arbitrary IDs. |
 | 6 | Switch once, then retire mailbox passwords | Verify both existing authorizations after restart and renewal. Exercise the passkey-only fallback. Remove the old sign-in paths and deployment variables. |
 

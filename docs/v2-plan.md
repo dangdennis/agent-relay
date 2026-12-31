@@ -2,7 +2,7 @@
 
 The [original review](v2-review.md) describes revision `4c6e0b8`. The released service now has activity and tracing in migration 10, the [registry and installation wizard](agents.md) in migration 11, and a server-rendered dashboard using self-hosted HTMX. Sections 1–3 below cover existing contracts and follow-up work. The [identity architecture](architecture.md) and [passkey migration procedure](identity-migration.md) govern the next release.
 
-**Next change** — extend the previous-binary fixture to cover schema 11. Adopt existing client authorizations under a passkey-managed personal organization. Preserve Dot and Duet in place. Keep the owner sign-in change independent from new providers and durable tasks.
+**Current rollout** — Schema 12 adopts existing client authorizations under a passkey-managed personal organization. Complete the owner switch and record live checks for each connection.
 
 ## Architecture and milestones
 
@@ -32,7 +32,7 @@ Keep Web responsible for HTTP and OAuth, Mailbox for MCP schemas, Security for p
 | 1 · Observe | Shipped in 10 · relay_events and message_context | Two-way trace, retry, denial and retention without content leakage |
 | 2 · Dashboard | Shipped with 10 and enhanced with HTMX | Owner isolation, inspector checks and live update recovery |
 | 3 · Registry | Shipped in 11 · agents, routes, capabilities, enrollment, probes and grant views | Third client isolated until activated. Original grants remain valid. |
-| 3A · Passkeys and connections | Next · additive organization, credential, challenge, recovery and policy records | [All six migration stages](identity-migration.md#staged-implementation) and [separate client checks](platform-validation.md#connection-migration-checks) |
+| 3A · Passkeys and connections | Schema 12 · organization, credential, challenge, recovery and policy records | [All six migration stages](identity-migration.md#staged-implementation) and [separate client checks](platform-validation.md#connection-migration-checks) |
 | 4 · Enforce policy | Proposed · policy versions, limits, approvals and retention settings | Directed rules, revocation, privacy and loop tests before widening access |
 | 5 · Interoperate | Reuse MCP. Add verified external mappings only when required. | Gemini synthetic round trip on an eligible account or a precise blocker. Keep polling. |
 | 6 · Durable tasks | Proposed · tasks, task_updates and task receipts | Concurrent claims, recovery, cancellation and causal reconstruction. Enable A2A task methods only after this. |
@@ -65,7 +65,7 @@ A refused transaction rolls back its events. Return a typed refusal and write a 
 
 ## 2. Owner dashboard
 
-Today the owner opens `/manage` using a mailbox session and the other mailbox password. During increment 3A, move management to a passkey-authenticated human session. Open **My agents** by default. Keep emergency suspension available immediately. Require a fresh, single-use confirmation bound to the exact sensitive change. Remove the old elevation and mailbox credentials after [cutover](identity-migration.md#6-switch-and-verify).
+Before [cutover](identity-migration.md#6-switch-and-verify), both legacy mailbox credentials protect initial setup. After cutover the owner uses **My agents**, can immediately suspend a connection, and confirms sensitive changes with a fresh passkey assertion.
 
 Build server-rendered responsive HTML with Rook, same-origin assets, keyboard controls and bounded keyset pagination. Keep self-hosted HTMX for navigation, refresh and filtering. Use a small same-origin script for WebAuthn. Label all views **Relay activity**. Use explicit states for no evidence, expired content, incomplete history and unavailable features.
 
