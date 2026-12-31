@@ -3,6 +3,7 @@ import auth.OAuth
 import rook.Attr
 import rook.Html
 import rook.Htmx
+import rook.Origin
 import rook.Req
 import rook.Res
 import Identity
@@ -11,16 +12,44 @@ import Events
 import Security
 
 Views :: [].{
-	favicon = Html.link([Attr.rel("icon"), Attr.href("/relay.svg")])
+	og : Str, Str -> Html
+	og = |key, content| Html.meta([Attr.attr("property", "og:${key}"), Attr.content(content)])
+
+	# Previews are public. Keep page titles, query parameters and account data out.
+	branding : Origin -> Html
+	branding = |origin| {
+		base = origin.to_str()
+		image = "${base}/relay-og.png"
+		description = "A shared inbox for your AI agents."
+		alt = "Agent Relay connects two agents through a shared inbox."
+		Html.fragment([
+			Html.link([Attr.rel("icon"), Attr.href("/favicon.svg"), Attr.type_("image/svg+xml"), Attr.attr("sizes", "any")]),
+			Html.link([Attr.rel("apple-touch-icon"), Attr.href("/apple-touch-icon.png"), Attr.attr("sizes", "180x180")]),
+			Html.meta([Attr.name("description"), Attr.content(description)]),
+			og("type", "website"),
+			og("title", "Agent Relay"),
+			og("description", description),
+			og("url", "${base}/"),
+			og("image", image),
+			og("image:type", "image/png"),
+			og("image:width", "1200"),
+			og("image:height", "630"),
+			og("image:alt", alt),
+			Html.meta([Attr.name("twitter:card"), Attr.content("summary_large_image")]),
+			Html.meta([Attr.name("twitter:image"), Attr.content(image)]),
+			Html.meta([Attr.name("twitter:image:alt"), Attr.content(alt)]),
+		])
+	}
+
 	stylesheet = Html.link([Attr.rel("stylesheet"), Attr.href("/relay.css")])
 
-	document : Str, Str, Str, List(Html) -> Html.Document
-	document = |path, owner, title, content| {
+	document : Origin, Str, Str, Str, List(Html) -> Html.Document
+	document = |origin, path, owner, title, content| {
 		auth = path.starts_with("/account/") or path == "/login" or path == "/oauth/authorize"
 		width = if (auth) "auth" else if (path == "/manage") "unlock" else if (path == "/") "mailbox" else "settings"
 		Html.page({
 			title: "${title} · Agent Relay",
-			head: [favicon, stylesheet, Html.when(auth or Identity.human(owner), passkeys)],
+			head: [branding(origin), stylesheet, Html.when(auth or Identity.human(owner), passkeys)],
 			body: [
 				if (auth) Html.div([Attr.class("auth-brand")], [wordmark]) else header(path, owner),
 				Html.main([Attr.class(width)], [Html.h1([], [Html.text(title)])].concat(content)),
@@ -30,8 +59,8 @@ Views :: [].{
 
 	# Only elevated management pages share this shell. A boosted navigation
 	# replaces the body and title, leaving styles and scripts loaded once.
-	console : Req, Str, Str, Str, Html -> Res
-	console = |req, area, owner, title, main| {
+	console : Req, Origin, Str, Str, Str, Html -> Res
+	console = |req, origin, area, owner, title, main| {
 		caption = "${title} · Agent Relay"
 		body = [header(area, owner), main]
 		if req.is_htmx() {
@@ -42,7 +71,7 @@ Views :: [].{
 				title: caption,
 				html_attrs: [Attr.lang("en")],
 				head: [
-					favicon,
+					branding(origin),
 					stylesheet,
 					Html.when(Identity.human(owner), passkeys),
 					Html.link([Attr.rel("stylesheet"), Attr.href("/activity.css")]),

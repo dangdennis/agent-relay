@@ -3,6 +3,12 @@ import "assets/htmx-2.0.11.min.js" as htmx_script : Str
 import "assets/activity.js" as activity_script : Str
 import "assets/relay.css" as relay_css : Str
 import "assets/activity.css" as activity_css : Str
+import "assets/relay-light.svg" as light_icon : List(U8)
+import "assets/relay-dark.svg" as dark_icon : List(U8)
+import "assets/favicon.svg" as favicon : List(U8)
+import "assets/favicon.ico" as fallback_icon : List(U8)
+import "assets/apple-touch-icon.png" as touch_icon : List(U8)
+import "assets/relay-og.png" as social_card : List(U8)
 import "assets/geist.woff2" as geist : List(U8)
 import "assets/geist-mono.woff2" as mono : List(U8)
 import pf.Sqlite
@@ -188,6 +194,9 @@ login! = |ctx, req| {
 	Err(NotLoggedIn)
 }
 
+public_asset : Str, List(U8) -> Res
+public_asset = |mime, bytes| Res.bytes(mime, bytes).add_header("Cache-Control", "public, max-age=86400")
+
 pages : List(Route.Action(Web.Context, Res, Route.Errors([])))
 pages = [
 	Route.get("/activity.css").handle(|_| Ok(Res.text(activity_css).with_content_type("text/css; charset=utf-8"))),
@@ -198,9 +207,15 @@ pages = [
 	Route.post("/manage/agents").handle(signed_in(manage!)),
 	Route.get("/manage/events").handle(signed_in(manage!)),
 	Route.get("/manage/message").handle(signed_in(manage!)),
-	Route.get("/relay.svg").handle(|_| Ok(Res.text(Html.render(Views.mark)).with_content_type("image/svg+xml"))),
-	Route.get("/geist.woff2").handle(|_| Ok(Res.bytes("font/woff2", geist).add_header("Cache-Control", "public, max-age=86400"))),
-	Route.get("/geist-mono.woff2").handle(|_| Ok(Res.bytes("font/woff2", mono).add_header("Cache-Control", "public, max-age=86400"))),
+	Route.get("/relay.svg").handle(|_| Ok(public_asset("image/svg+xml", favicon))),
+	Route.get("/favicon.svg").handle(|_| Ok(public_asset("image/svg+xml", favicon))),
+	Route.get("/relay-light.svg").handle(|_| Ok(public_asset("image/svg+xml", light_icon))),
+	Route.get("/relay-dark.svg").handle(|_| Ok(public_asset("image/svg+xml", dark_icon))),
+	Route.get("/favicon.ico").handle(|_| Ok(public_asset("image/x-icon", fallback_icon))),
+	Route.get("/apple-touch-icon.png").handle(|_| Ok(public_asset("image/png", touch_icon))),
+	Route.get("/relay-og.png").handle(|_| Ok(public_asset("image/png", social_card))),
+	Route.get("/geist.woff2").handle(|_| Ok(public_asset("font/woff2", geist))),
+	Route.get("/geist-mono.woff2").handle(|_| Ok(public_asset("font/woff2", mono))),
 	Route.get("/relay.css").handle(|_| Ok(Res.text(relay_css).with_content_type("text/css; charset=utf-8"))),
 	Route.post("/logout").handle(
 		|i| {
@@ -287,7 +302,7 @@ disconnect! = |req, ctx, login| {
 Page : { title : Str, status : Status, owner : Str }
 
 page : Req, Web.Context, Page, (Html -> List(Html)) -> Answer
-page = |req, ctx, info, body| form_page(req, ctx, info.status, |csrf| Html.document_response(Views.document(req.path(), info.owner, info.title, body(csrf))))
+page = |req, ctx, info, body| form_page(req, ctx, info.status, |csrf| Html.document_response(Views.document(ctx.origin, req.path(), info.owner, info.title, body(csrf))))
 
 # Called only after manage! has verified both the login and the elevation.
 settings : Req, Web.Context, Page, (Html -> List(Html)) -> Answer
@@ -298,7 +313,7 @@ settings = |req, ctx, info, body| form_page(
 	|csrf| {
 		area = if (req.path() == "/manage/message") "/manage" else "/manage/agents"
 		main = Html.main([Attr.class("settings"), Htmx.boost(True)], [Html.h1([], [Html.text(info.title)])].concat(body(csrf)))
-		Views.console(req, area, info.owner, info.title, main)
+		Views.console(req, ctx.origin, area, info.owner, info.title, main)
 	},
 )
 
@@ -521,7 +536,7 @@ manage! = |req, ctx, login| {
 		}
 		_ => {
 			data = Activity.load!(ctx.db, Activity.filters(req)) ? |_| Unavailable
-			Ok(Dashboard.page(req, data, login.owner()))
+			Ok(Dashboard.page(req, ctx.origin, data, login.owner()))
 		}
 	}?
 	Ok(Htmx.vary(response).add_vary("HX-Target").no_store())
