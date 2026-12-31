@@ -197,6 +197,11 @@ def running(binary, *, crash=False, **settings):
         p.wait(timeout=10)
 
 
+def original_pair(owner):
+    peer = {"dot": "duet", "duet": "dot"}[owner]
+    return dict(self=owner, peer=peer, peers=[dict(id=peer, name=peer.title(), capabilities="")])
+
+
 def check_access():
     http("/mcp", {}, status=(401,))
     http("/_rook/jobs", {}, status=(404,))
@@ -211,7 +216,9 @@ def check_access():
         "get_thread",
     }
     assert call(read, "send_message", recipient="duet", body="blocked", key="test") is None
-    assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
+    # This helper also runs against releases that predate the peers array.
+    identity = call(dot, "list_agents")
+    assert (identity["self"], identity["peer"]) == ("dot", "duet")
     assert call(dot, "send_message", recipient="dot", body="blocked", key="test") is None
     return cid, creds, dot, duet
 
@@ -266,8 +273,9 @@ def check_mailbox_contract(binary):
             "reply_message": {"id", "lease", "body", "key"},
             "acknowledge_message": {"id", "lease", "key"},
         }
-        for token, owner, peer in [(dot, "dot", "duet"), (duet, "duet", "dot")]:
-            assert call(token, "list_agents") == {"self": owner, "peer": peer}
+        for token, owner in [(dot, "dot"), (duet, "duet")]:
+            assert call(token, "list_agents") == original_pair(owner)
+            assert call(token, "list_agents", owner="third") is None
             tools = {t["name"]: t for t in rpc(token, "tools/list", {})["result"]["tools"]}
             for name, names in fields.items():
                 schema = tools[name]["inputSchema"]
@@ -293,6 +301,40 @@ def check_mailbox_contract(binary):
             )
         assert call(duet, "get_thread", thread="private")["messages"][0]["id"] == "private"
         assert call(dot, "get_thread", thread="private") == {"messages": []}
+
+
+def check_directory(binary):
+    """A full listing can span multiple list_peers pages. Only outbound routes count."""
+    with running(binary):
+        dot = authorize("dot", ("mail:read",))[1]["access_token"]
+        duet = authorize("duet")[1]["access_token"]
+        write = authorize("dot", ("mail:write",))[1]["access_token"]
+        assert call(write, "list_agents") is None
+        ids = [f"test-{i:02}" for i in range(21)]
+        with database() as db:
+            db.executemany(
+                "INSERT INTO agents(id,name,provider,transport,status) VALUES(?,?,'Custom','poll','active')",
+                [(agent, agent) for agent in reversed(ids)],
+            )
+            db.executemany("INSERT INTO agent_routes VALUES('dot',?)", [(agent,) for agent in ids])
+        expected = original_pair("dot")
+        expected["peers"].extend(dict(id=agent, name=agent, capabilities="") for agent in ids)
+        assert call(dot, "list_agents") == expected
+        assert call(duet, "list_agents") == original_pair("duet")
+        first = call(dot, "list_peers", after="-")
+        assert first == dict(peers=expected["peers"][:20], more=True)
+        last = call(dot, "list_peers", after=first["peers"][-1]["id"])
+        assert last == dict(peers=expected["peers"][20:], more=False)
+        # The original partner field identifies a pairing even after permission is removed.
+        with database() as db:
+            db.execute("DELETE FROM agent_routes WHERE sender='duet'")
+        assert call(duet, "list_agents") == dict(self="duet", peer="dot", peers=[])
+        assert call(duet, "send_message", recipient="dot", key="denied", body="Blocked") is None
+        with database() as db:
+            assert db.execute(
+                "SELECT operation,count(*) FROM relay_events WHERE event_type='permission.granted' "
+                "AND actor='dot' AND operation IN ('list_agents','list_peers') GROUP BY operation ORDER BY operation"
+            ).fetchall() == [("list_agents", 1), ("list_peers", 2)]
 
 
 def subscribe(duet):
@@ -863,7 +905,7 @@ def check_controls(fixture):
         control("dot", "suspend-duet")
         assert "Relay restrictions are active" in console("duet")
         http("/mcp", {}, token=duet, status=(403,))
-        assert call(dot, "list_agents")["self"] == "dot"
+        assert call(dot, "list_agents") == original_pair("dot")
         queued = call(dot, "send_message", **send)
         assert queued
         with database() as db:
@@ -1240,7 +1282,7 @@ def check_google_preset(binary):
             return detail
 
         check_steps(0)
-        identity = dict(self=agent, status="testing")
+        identity = dict(self=agent, status="testing", peers=[])
         assert call(token, "list_agents") == identity
         check_steps(1)
         item, = call(token, "list_inbox")["messages"]
@@ -1283,10 +1325,12 @@ def check_handoff(dot, duet, atlas, browser, change, claim, msg, private):
     detail = "/manage/message?" + urlencode(dict(id=other["id"], trace=trace))
     http(detail, cookie=sessions["dot"], status=(403,))
     assert "Inspector check" in http(detail, cookie=browser)[0]
-    assert "atlas" in [p["id"] for p in call(duet, "list_peers", after="-")["peers"]]
+    assert [p["id"] for p in call(duet, "list_agents")["peers"]] == ["atlas", "dot"]
+    assert [p["id"] for p in call(atlas, "list_agents")["peers"]] == ["dot"]
     branch_claim = call(duet, "claim_message", id=branch["id"], key="branch")
     assert call(duet, "send_related", **branch_claim, recipient="atlas", body="stop", key="nested") is None
     change("routes", peer="duet", direction="none")
+    assert call(duet, "list_agents") == original_pair("duet")
     assert branch_item["body"] == related["body"] and msg["id"] not in str(branch_item)
     with database() as db:
         parent, child = [db.execute("SELECT trace_id FROM relay_threads WHERE thread=?", (m["thread"],)).fetchone()[0]
@@ -1371,9 +1415,10 @@ def check_registry(binary, fixture):
         http(path, token=atlas, status=(303,))
         with database() as db:
             assert db.execute("SELECT authenticated FROM agents WHERE id='atlas'").fetchone() == (None,)
-        assert call(atlas, "list_agents") == dict(self="atlas", status="testing")
+        assert call(atlas, "list_agents") == dict(self="atlas", status="testing", peers=[])
         assert call(atlas, "get_thread", thread=private["thread"]) is None
         assert call(atlas, "send_message", recipient="dot", body="denied", key="blocked") is None
+        assert call(dot, "list_agents") == original_pair("dot")
         assert call(dot, "list_peers", after="-") is None
         assert "events" not in rpc(atlas, "initialize", {"protocolVersion": "2025-11-25"})["result"]["capabilities"]
         change("activate", 422)
@@ -1387,7 +1432,10 @@ def check_registry(binary, fixture):
         assert call(atlas, "acknowledge_message", **lease, key="done")["processed"]
         change("activate")
         assert call(atlas, "list_inbox") == {"messages": []}
-        assert [p["id"] for p in call(atlas, "list_peers", after="-")["peers"]] == ["dot"]
+        outbound = [dict(id="dot", name="Dot", capabilities="")]
+        assert call(atlas, "list_agents") == dict(self="atlas", status="active", peers=outbound)
+        assert call(atlas, "list_peers", after="-") == dict(peers=outbound, more=False)
+        assert call(dot, "list_agents") == original_pair("dot")
         assert call(atlas, "get_thread", thread=private["thread"]) == {"messages": []}
         assert call(atlas, "claim_message", id=private["id"], key="stolen") is None
         request = dict(recipient="dot", key="chain", body="Synthetic summary")
@@ -1400,20 +1448,27 @@ def check_registry(binary, fixture):
         answer = dict(**claim, key="reply-third", body="Received")
         assert call(dot, "reply_message", **answer) is None
         change("routes", peer="dot", direction="both")
-        assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
-        assert [p["id"] for p in call(dot, "list_peers", after="-")["peers"]] == ["atlas", "duet"]
+        directory = original_pair("dot")
+        directory["peers"].insert(0, dict(id="atlas", name="<Atlas>", capabilities="coaching, summary"))
+        assert call(dot, "list_agents") == directory
+        assert call(dot, "list_peers", after="-") == dict(peers=directory["peers"], more=False)
+        assert call(duet, "list_agents") == original_pair("duet")
         check_handoff(dot, duet, atlas, browser, change, claim, msg, private)
         reply = call(dot, "reply_message", **answer)
         assert reply and call(atlas, "list_inbox")["messages"][-1]["id"] == reply["id"]
         assert call(duet, "list_inbox")["messages"][0]["id"] == private["id"]
-        change("routes", peer="dot", direction="none")
-        assert call(dot, "reply_message", **answer) is None
-        assert call(atlas, "send_message", **request) is None
         change("suspend")
         http("/mcp", {}, token=atlas, status=(403,))
+        assert call(dot, "list_agents") == original_pair("dot")
         change("resume")
+        assert call(dot, "list_agents") == directory
         change("profile", name="Atlas 2", capabilities="summary")
-        assert call(atlas, "list_agents")["status"] == "active"
+        assert call(dot, "list_agents")["peers"][0] == dict(id="atlas", name="Atlas 2", capabilities="summary")
+        change("routes", peer="dot", direction="none")
+        assert call(dot, "list_agents") == original_pair("dot")
+        assert call(atlas, "list_agents") == dict(self="atlas", status="active", peers=[])
+        assert call(dot, "reply_message", **answer) is None
+        assert call(atlas, "send_message", **request) is None
         control("duet", "read-only")
         assert call(atlas, "claim_message", id=reply["id"], key="blocked") is None
         control("duet", "read-write")
@@ -1431,14 +1486,14 @@ def check_registry(binary, fixture):
         last = code(change("rotate", 200, transport="push"))
         http("/oauth/token", pending, form=True, status=(400,))
         current = connect(last)[1]["access_token"]
-        assert call(current, "list_agents")["status"] == "testing"
+        assert call(current, "list_agents") == dict(self="atlas", status="testing", peers=[])
         change("activate", 422)
         check_push_revocation(dot, current, change)
         assert call(dot, "send_message", recipient="atlas", key="revoked", body="denied") is None
         change("resume", 422)
         change("rotate", 422, transport="poll")
         http("/mcp", {}, token=current, status=(401,))
-        assert call(dot, "list_agents")["peer"] == "duet"
+        assert call(dot, "list_agents") == original_pair("dot")
         with database() as db:
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             events = db.execute("SELECT * FROM relay_events").fetchall()
@@ -1502,7 +1557,7 @@ def check_rollback(previous, binary, fallback, work):
             assert db.execute("SELECT * FROM subscriptions").fetchall() == saved
         assert call(read, "send_message", **send) is None
         new = json.loads(http("/oauth/token", pending, form=True)[0])
-        assert call(new["access_token"], "list_agents") == {"self": "duet", "peer": "dot"}
+        assert call(new["access_token"], "list_agents") == original_pair("duet")
         trace, source = db.execute(
             "SELECT trace_id,source FROM relay_events WHERE message_id=?", (root["id"],)
         ).fetchone()
@@ -1515,7 +1570,7 @@ def check_rollback(previous, binary, fallback, work):
         )[0])
         dot = refreshed["access_token"]
         assert db.execute("SELECT count(*) FROM grant_continuity WHERE refreshed IS NOT NULL").fetchone() == (1,)
-        assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
+        assert call(dot, "list_agents") == original_pair("dot")
         claim = call(duet, "claim_message", id=root["id"], key="claim")
         reply = call(duet, "reply_message", **claim, body="After migration", key="reply")
     expect_start_failure(previous)
@@ -1563,6 +1618,8 @@ def run(fixture):
         check_rollback(previous, binary, os.environ.get("RELAY_FALLBACK_BIN", binary), fixture.parent)
     env["RELAY_DB"] = str(fixture.parent / "contract.sqlite3")
     check_mailbox_contract(binary)
+    env["RELAY_DB"] = str(fixture.parent / "directory.sqlite3")
+    check_directory(binary)
     env["RELAY_DB"] = str(fixture.parent / "encryption.sqlite3")
     check_encryption(previous, binary)
     env["RELAY_DB"] = str(fixture.parent / "retention.sqlite3")
@@ -1578,7 +1635,7 @@ def run(fixture):
         assert sent and sent == call(dot, "send_message", **before)
         claim = call(duet, "claim_message", id=sent["id"], key="upgrade-claim")
         assert call(duet, "acknowledge_message", **claim, key="upgrade-ack")["processed"]
-        assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
+        assert call(dot, "list_agents") == original_pair("dot")
         check_unsafe_destinations(duet)
     with running(fixture, crash=True):
         sub, sid = subscribe(duet)
@@ -1599,7 +1656,7 @@ def run(fixture):
         check_disconnect_and_logout(duet)
         check_revocation(cid, creds, sub)
     print(
-        "PASS registry, scoped routes, enrollment, isolated delivery tests, tracing, dashboard, SSE, owner controls, encryption, retention, OAuth, scopes, "
+        "PASS registry, peer discovery, scoped routes, enrollment, isolated delivery tests, tracing, dashboard, SSE, owner controls, encryption, retention, OAuth, scopes, "
         "signed events, retry, rotation, restart, replay, leases, replies, review, budgets and revocation"
     )
 
