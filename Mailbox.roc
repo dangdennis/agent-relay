@@ -59,7 +59,7 @@ Mailbox :: [].{
 			}
 			Event(event) => Events.handle!(access.db, owner, access.grant, access.callback, event)
 			Call(call) => {
-				outcome = match perform!(access, call, allowed, testing) {
+				outcome = match perform!(access, call, allowed, testing, policy.peer) {
 					Ok(value) => Done(value)
 					Err(Refused(code, reason)) => {
 						hint = match call.tool() {
@@ -105,8 +105,8 @@ tool = |{ name, description, fields, read_only }| {
 	{ name, title: name.replace_each("_", " "), description, input_schema, read_only }
 }
 
-perform! : Mailbox.Access, Mcp.Call, List(Spec), Bool => Try(JsonValue, Store.Error)
-perform! = |access, call, allowed, testing| {
+perform! : Mailbox.Access, Mcp.Call, List(Spec), Bool, Str => Try(JsonValue, Store.Error)
+perform! = |access, call, allowed, testing, peer| {
 	owner = access.owner
 	op = call.tool()
 	spec = allowed.find_first(|t| t.name == op) ? |_| Refused("unknown_operation", "Unknown operation.")
@@ -118,9 +118,10 @@ perform! = |access, call, allowed, testing| {
 	actor = { owner, grant: access.grant }
 	if op == "list_agents" {
 		Audit.decision!(SQLite.pool(access.db), owner, op, Granted)?
-		return match Security.peer(owner) {
-			Ok(peer) => Ok(Object([("self", String(owner)), ("peer", String(peer))]))
-			Err(_) => Ok(Object([("self", String(owner)), ("status", String(if (testing) "testing" else "active"))]))
+		return if !peer.is_empty() and !testing {
+			Ok(Object([("self", String(owner)), ("peer", String(peer))]))
+		} else {
+			Ok(Object([("self", String(owner)), ("status", String(if (testing) "testing" else "active"))]))
 		}
 	}
 	if testing {

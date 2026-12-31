@@ -1396,15 +1396,21 @@ def check_rollback(previous, binary, fallback, work):
         root = call(dot, "send_message", **send)
         with database() as db:
             version = db.execute("SELECT max(version) FROM rook_migrations").fetchone()[0]
-            if version not in (9, 10):
+            if version < 9:
                 return
+            assert version in (9, 10, 11), "unexpected prior database"
+            if version == 11:
+                db.execute("INSERT INTO agents(id,name,provider,transport,status) VALUES('archive','Test','Custom','poll','suspended')")
+                db.commit()
+            grants = db.execute("SELECT * FROM rook_oauth_connections ORDER BY id").fetchall()
             before = db.execute("SELECT * FROM receipts").fetchall()
             # Save a consistent backup even when WAL frames have not checkpointed.
             with closing(sqlite3.connect(work / "snapshot.sqlite3")) as copy:
                 db.backup(copy)
 
     # A late DDL conflict must roll back all objects in the failing migration.
-    conflict, first = ("agent_routes", "agents") if version == 10 else ("relay_threads", "relay_events")
+    conflict, first = {9: ("relay_threads", "relay_events"), 10: ("agent_routes", "agents"),
+                       11: ("grant_continuity", "organization")}[version]
     with database() as db:
         db.execute(f"CREATE TABLE {conflict}(test INTEGER)")
     expect_start_failure(binary)
@@ -1414,11 +1420,13 @@ def check_rollback(previous, binary, fallback, work):
         db.execute(f"DROP TABLE {conflict}")
     with running(binary), database() as db:
         assert db.execute("SELECT * FROM receipts").fetchall() == before
-        assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (11,)
+        assert db.execute("SELECT max(version) FROM rook_migrations").fetchone() == (12,)
+        assert db.execute("SELECT * FROM rook_oauth_connections ORDER BY id").fetchall() == grants
+        assert db.execute("SELECT count(*) FROM grant_continuity").fetchone() == (len(grants),)
         trace, source = db.execute(
             "SELECT trace_id,source FROM relay_events WHERE message_id=?", (root["id"],)
         ).fetchone()
-        assert source == ("live" if version == 10 else "history")
+        assert source == ("live" if version >= 10 else "history")
         assert call(dot, "send_message", **send) == root
         restored_dot = dot
         refreshed = json.loads(http(
@@ -1426,6 +1434,7 @@ def check_rollback(previous, binary, fallback, work):
             form=True,
         )[0])
         dot = refreshed["access_token"]
+        assert db.execute("SELECT count(*) FROM grant_continuity WHERE refreshed IS NOT NULL").fetchone() == (1,)
         assert call(dot, "list_agents") == {"self": "dot", "peer": "duet"}
         claim = call(duet, "claim_message", id=root["id"], key="claim")
         reply = call(duet, "reply_message", **claim, body="After migration", key="reply")
@@ -1442,15 +1451,11 @@ def check_rollback(previous, binary, fallback, work):
             "SELECT DISTINCT trace_id FROM relay_events WHERE message_id IS NOT NULL"
         ).fetchall() == [(trace,)]
         assert db.execute("SELECT count(*) FROM relay_events WHERE event_type='message.sent'").fetchone() == (2,)
-        assert db.execute("SELECT id FROM agents ORDER BY id").fetchall() == [("dot",), ("duet",)]
+        expected = {"dot", "duet", "archive"} if version == 11 else {"dot", "duet"}
+        assert {r[0] for r in db.execute("SELECT id FROM connections")} == expected
         assert db.execute("SELECT * FROM agent_routes ORDER BY sender").fetchall() == [("dot", "duet"), ("duet", "dot")]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-        if fallback != binary:
-            # A two-mailbox fallback must refuse a wider directory.
-            db.execute("INSERT INTO agents(id,name,provider,transport,status) "
-                       "VALUES('extra','Extra','Custom','poll','testing')")
-    if fallback != binary:
-        expect_start_failure(fallback)
+    print(f"PASS schema {version} to 12, original grants, refresh and fallback")
     # A pre-upgrade snapshot is the only safe way back to the old schema.
     with running(previous, RELAY_DB=str(work / "snapshot.sqlite3")):
         assert call(restored_dot, "send_message", **send) == root

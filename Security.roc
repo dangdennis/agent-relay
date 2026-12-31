@@ -44,7 +44,7 @@ Security :: [].{
 
 	live = "id=:grant AND owner=:owner AND min(expires,access_expires)>unixepoch() AND suspended=0"
 
-	Access : { status : Str, suspended : I64, read_only : I64, transport : Str, directory : I64 }
+	Access : { status : Str, suspended : I64, read_only : I64, transport : Str, peer : Str, directory : I64 }
 
 	access! : Sqlite.Db, Grant => Try([Some(Access), None], [Storage])
 	access! = |db, actor| SQLite.transaction_with!(
@@ -132,6 +132,6 @@ record! = |conn, actor, action| {
 }
 
 access_sql =
-	\\SELECT status,suspended,read_only,transport,
-	\\ owner NOT IN ('dot','duet') OR EXISTS(SELECT 1 FROM active_routes WHERE sender=:owner AND recipient NOT IN ('dot','duet')) AS directory
+	\\SELECT status,suspended,read_only,transport,peer,
+	\\ peer='' OR EXISTS(SELECT 1 FROM active_routes WHERE sender=:owner AND recipient<>agent_grants.peer) AS directory
 	\\FROM agent_grants WHERE id=:grant AND owner=:owner AND min(expires,access_expires)>unixepoch()

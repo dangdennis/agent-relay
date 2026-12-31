@@ -303,7 +303,7 @@ can_subscribe = "c.id=:grant AND c.transport='push' AND min(c.expires,c.access_e
 # grant-bound destination can renew after activation. A different URL needs
 # another enrollment and probe. Keep existing clients' multi-subscription API.
 permitted_destination =
-	\\(c.owner IN ('dot','duet') OR
+	\\(c.multiple OR
 	\\ (c.status='testing' AND NOT EXISTS(SELECT 1 FROM subscriptions s WHERE s.grant_id=c.id AND s.sid<>:sid AND s.expires>0)) OR
 	\\ EXISTS(SELECT 1 FROM subscriptions s WHERE s.grant_id=c.id AND s.sid=:sid AND s.expires>0))
 

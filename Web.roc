@@ -48,6 +48,7 @@ import AgentsPage
 import Enrollment
 import Journal
 import RegistrySchema
+import IdentitySchema
 import Audit
 import Events
 import jobs.Runner
@@ -88,6 +89,7 @@ Web :: [].{
 				{ version: 9, statements: Security.schema },
 				{ version: 10, statements: Journal.schema },
 				{ version: 11, statements: RegistrySchema.schema },
+				{ version: 12, statements: IdentitySchema.schema },
 			],
 		) ? |_| Fail("cannot migrate ${file}")
 		SQLite.query(Store.redact_sql).execute!(SQLite.pool(db), {}) ? |_| Fail("cannot apply message retention")
