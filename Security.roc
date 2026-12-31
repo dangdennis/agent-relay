@@ -47,14 +47,16 @@ Security :: [].{
 
 	Access : { status : Str, suspended : I64, read_only : I64, transport : Str, peer : Str, directory : I64 }
 
+	lookup_access! : SQLite.Connection, Grant => Try([Some(Access), None], [Storage])
+	lookup_access! = |conn, actor| Ok(SQLite.query(access_sql).optional!(conn, actor) ? |_| Storage)
+
 	access! : Sqlite.Db, Grant => Try([Some(Access), None], [Storage])
 	access! = |db, actor| SQLite.transaction_with!(
 		db,
 		|_| Storage,
 		|tx| {
 			conn = SQLite.within(tx)
-			current : [Some(Access), None]
-			current = SQLite.query(access_sql).optional!(conn, actor) ? |_| Storage
+			current = lookup_access!(conn, actor)?
 			Audit.decision!(conn, actor.owner, "mcp", Authenticated)?
 			if current != None {
 				SQLite.query("UPDATE agents SET authenticated=coalesce(authenticated,unixepoch()),last_seen=unixepoch() WHERE id=:owner").execute!(conn, { owner: actor.owner }) ? |_| Storage

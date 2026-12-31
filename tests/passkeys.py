@@ -18,8 +18,8 @@ with tempfile.TemporaryDirectory() as tmp:
     with s["running"]("build/relay"):
         data = dict(oauth=s["authorization_request"]()[0], base=s["base"], dot=env["DOT_PASSWORD"], duet=env["DUET_PASSWORD"])
         subprocess.run(["node", "tests/passkeys.cjs"], input=json.dumps(data), text=True, check=True)
-        assert s["call"](dot, "list_agents") == dict(self="dot", peer="duet")
-        assert s["call"](duet, "list_agents") == dict(self="duet", peer="dot")
+        assert s["call"](dot, "list_agents") == s["original_pair"]("dot")
+        assert s["call"](duet, "list_agents") == s["original_pair"]("duet")
         s["http"]("/manage", cookie=old, status=(303,))
         page, cookie = s["http"]("/login")
         s["http"]("/login", dict(username="dot", password=env["DOT_PASSWORD"], _csrf=s["csrf"](page)),

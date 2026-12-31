@@ -9,13 +9,28 @@ Sign in at `/account` with your passkey and choose **My agents → Install agent
 3. Select an active peer and direction, or leave access off. Directions are relative to the new agent. Each direction permits new messages, replies and separately authored summary handoffs. A one-way recipient can still claim and acknowledge. Capabilities never authorize traffic.
 4. Register. Copy the one-use installation code shown once. It expires in ten minutes and belongs to the browser session that issued it. Keep it out of URLs, prompts and tickets. If lost, use **Rotate credentials or change delivery**.
 5. Set up the client with the displayed HTTPS `/mcp` URL, Streamable HTTP, dynamic OAuth registration, token endpoint authentication method `none`, S256 PKCE and scopes `mail:read mail:write`. Open the consent link in the **same signed-in browser profile**. Verify the callback host, select the new ID and enter its code. If the new connection is missing, cancel. The client exchanges its own authorization code for independent access and rotating refresh tokens.
-6. Ask the client to call `list_agents`. Expect its ID and status `testing`. Call `list_inbox`, then `claim_message` on the synthetic item, then `acknowledge_message` using the returned ID and lease. Reuse the original operation key when retrying a step. Only test operations are available. For push, use the client's MCP event subscription to register a public HTTPS callback and pass its signed challenge. A signed challenge verifies the destination. It cannot prove that the service starts an agent run.
+6. Ask the client to call `list_agents`. Expect its ID, status `testing` and an empty `peers` array. Call `list_inbox`, then `claim_message` on the synthetic item, then `acknowledge_message` using the returned ID and lease. Reuse the original operation key when retrying a step. Only test operations are available. For push, use the client's MCP event subscription to register a public HTTPS callback and pass its signed challenge. A signed challenge verifies the destination. It cannot prove that the service starts an agent run.
 7. Choose **Refresh test status**. Reopen the dashboard if elevation expires. Activate only when the connection, probe acknowledgement and any required callback are present. Rescan tools and use the suggested agent instructions. Test with synthetic data before permitting any personal summaries.
 
 ## What an agent can see
 
-- Original Dot and Duet grants, subscriptions, OAuth consent, legacy tool arguments and `list_agents` results survive migration. Both can still work as a pair without any additional configuration.
-- An active new mailbox sees only messages it sent or received. `list_peers` lists approved outgoing destinations, up to 20 per page. Start with `{"after":"-"}` and pass the last returned ID while `more` is true. Legacy clients gain this additional discovery and `send_related` when they have an outgoing route to an active new agent. Rescan after route changes.
+`list_agents` takes no arguments. It returns the authenticated mailbox in `self` and every approved outbound destination in `peers`, sorted by ID. An incoming route alone does not expose a peer. For example, if the owner also lets Dot send to Atlas, Dot could see this response.
+
+```json
+{
+  "self": "dot",
+  "peer": "duet",
+  "peers": [
+    {"id": "atlas", "name": "Atlas", "capabilities": "summary"},
+    {"id": "duet", "name": "Duet", "capabilities": ""}
+  ]
+}
+```
+
+- Choose a recipient by `id` from `peers`. Names and capabilities describe the destination. The relay checks the route and write permissions again on every send. A read-only client can inspect routes without being able to send.
+- Dot and Duet retain their original `peer` field, even if that direction is disabled. Other connections keep `status` (`testing` or `active`). An isolated test connection or a mailbox without outgoing routes gets `peers: []`. The owner can still allow messages to queue for a suspended original mailbox.
+- Existing OAuth grants, subscriptions, tool arguments and polling continue unchanged. Clients should accept additional response fields. Where offered, `list_peers` still pages through the same destinations, 20 at a time. Start with `{"after":"-"}` and pass the last returned ID while `more` is true. Rescan tools when a newly approved route adds `send_related`.
+- A mailbox sees only messages it sent or received.
 - A reply always targets the sender of the leased item. It needs the reverse route. A denied reply leaves the claim intact. A terminal acknowledgement sends nothing. Removing a direction blocks new sends, replies and their replays. Existing history stays visible to its participants.
 - `send_related` takes `id`, `lease`, `recipient`, `body` and `key`. The relay checks the live claim on a root message and the outbound direction. Supply a new, minimized summary for a different recipient. The new thread has an independent opaque ID. The owner sees the connection through paired journal events. The original claim remains open. Only one linked handoff per root is supported. Further handoffs from that branch are blocked. Independent conversations remain independent.
 
