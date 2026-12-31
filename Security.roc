@@ -45,7 +45,7 @@ Security :: [].{
 
 	live = "id=:grant AND owner=:owner AND min(expires,access_expires)>unixepoch() AND suspended=0"
 
-	Access : { status : Str, suspended : I64, read_only : I64, transport : Str, peer : Str, directory : I64 }
+	Access : { status : Str, suspended : I64, read_only : I64, transport : Str, offer_related : I64 }
 
 	lookup_access! : SQLite.Connection, Grant => Try([Some(Access), None], [Storage])
 	lookup_access! = |conn, actor| Ok(SQLite.query(access_sql).optional!(conn, actor) ? |_| Storage)
@@ -143,7 +143,8 @@ record! = |conn, actor, action| {
 	Ok({})
 }
 
+# Keep the existing send_related tool policy separate from recipient discovery.
 access_sql =
-	\\SELECT status,suspended,read_only,transport,peer,
-	\\ peer='' OR EXISTS(SELECT 1 FROM active_routes WHERE sender=:owner AND recipient<>agent_grants.peer) AS directory
+	\\SELECT status,suspended,read_only,transport,
+	\\ peer='' OR EXISTS(SELECT 1 FROM active_routes WHERE sender=:owner AND recipient<>agent_grants.peer) AS offer_related
 	\\FROM agent_grants WHERE id=:grant AND owner=:owner AND min(expires,access_expires)>unixepoch()

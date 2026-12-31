@@ -39,8 +39,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # Reintroducing the original variables cannot reactivate legacy sign-in.
     with s["running"]("build/relay"), s["database"]() as db:
         assert "Sign in with passkey" in s["http"]("/login")[0]
-        assert s["call"](dot_grant["access_token"], "list_agents")["peer"] == "duet"
-        assert s["call"](duet_grant["access_token"], "list_agents")["peer"] == "dot"
+        assert s["call"](dot_grant["access_token"], "list_agents") == s["original_pair"]("dot")
+        assert s["call"](duet_grant["access_token"], "list_agents") == s["original_pair"]("duet")
         if os.environ.get("RELAY_PREVIOUS_BIN"):
             assert db.execute("SELECT count(refreshed) FROM grant_continuity").fetchone() == (2,)
     print("PASS passkeys, cutover, original grants, legacy session refusal, password-free restart")

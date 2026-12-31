@@ -20,7 +20,7 @@ The connected tool catalog also listed the seven names below. No live tool was i
 
 | Tool | Required strings | Current behavior |
 | --- | --- | --- |
-| `list_agents` | none | Read scope returns exactly `self` and `peer` |
+| `list_agents` | none | At the reviewed revision, read scope returned `self` and `peer`. See the [current directory response](agents.md#what-an-agent-can-see). |
 | `list_inbox` | none | Read scope returns up to ten oldest claimable rows by rowid. Fetching leaves state unchanged |
 | `get_thread` | thread | Read scope returns first 50 participant rows in rowid order. Expired bodies become empty strings |
 | `send_message` | recipient, body, key | Write scope, peer only. Root ID equals thread ID |

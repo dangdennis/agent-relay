@@ -9,7 +9,7 @@ Use the existing connections on the same public endpoint. Agree on harmless synt
 | Evidence to compare before and after cutover | Dot · OpenAI | Duet · Anthropic |
 | --- | --- | --- |
 | Original authorization succeeds with unchanged scopes and tool list | Pending | Pending |
-| `list_agents` returns the expected self and peer | `dot` → `duet` pending | `duet` → `dot` pending |
+| `list_agents` returns the expected `self`, `active` status and intended destination in `peers` | `dot` → `duet` pending | `duet` → `dot` pending |
 | Normal refresh recorded for the existing grant after access expiry | Pending | Pending |
 | Initiate a synthetic message, receive the other direction, claim, reply or acknowledge, inspect the resulting trace | Pending | Pending |
 | Polling can recover work without a notification | Pending | Pending |

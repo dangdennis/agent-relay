@@ -14,12 +14,12 @@ Sign in at `/account` with your passkey and choose **My agents → Install agent
 
 ## What an agent can see
 
-`list_agents` takes no arguments. It returns the authenticated mailbox in `self` and every approved outbound destination in `peers`, sorted by ID. An incoming route alone does not expose a peer. For example, if the owner also lets Dot send to Atlas, Dot could see this response.
+`list_agents` takes no arguments. Every mailbox receives the same fields. `self` identifies the authenticated mailbox, `status` is `testing` or `active`, and `peers` lists all approved outbound destinations sorted by ID. An incoming route alone does not expose a peer. For example, if the owner also lets Dot send to Atlas, Dot could see this response.
 
 ```json
 {
   "self": "dot",
-  "peer": "duet",
+  "status": "active",
   "peers": [
     {"id": "atlas", "name": "Atlas", "capabilities": "summary"},
     {"id": "duet", "name": "Duet", "capabilities": ""}
@@ -28,8 +28,8 @@ Sign in at `/account` with your passkey and choose **My agents → Install agent
 ```
 
 - Choose a recipient by `id` from `peers`. Names and capabilities describe the destination. The relay checks the route and write permissions again on every send. A read-only client can inspect routes without being able to send.
-- Dot and Duet retain their original `peer` field, even if that direction is disabled. Other connections keep `status` (`testing` or `active`). An isolated test connection or a mailbox without outgoing routes gets `peers: []`. The owner can still allow messages to queue for a suspended original mailbox.
-- Existing OAuth grants, subscriptions, tool arguments and polling continue unchanged. Clients should accept additional response fields. Where offered, `list_peers` still pages through the same destinations, 20 at a time. Start with `{"after":"-"}` and pass the last returned ID while `more` is true. Rescan tools when a newly approved route adds `send_related`.
+- Testing connections and mailboxes without outgoing routes receive an empty `peers` array. The relay can still queue messages for a suspended original mailbox.
+- If the client expects the old two-mailbox response, update its instructions to read `peers` and refresh its cached tool list. Existing OAuth grants, subscriptions and polling continue unchanged.
 - A mailbox sees only messages it sent or received.
 - A reply always targets the sender of the leased item. It needs the reverse route. A denied reply leaves the claim intact. A terminal acknowledgement sends nothing. Removing a direction blocks new sends, replies and their replays. Existing history stays visible to its participants.
 - `send_related` takes `id`, `lease`, `recipient`, `body` and `key`. The relay checks the live claim on a root message and the outbound direction. Supply a new, minimized summary for a different recipient. The new thread has an independent opaque ID. The owner sees the connection through paired journal events. The original claim remains open. Only one linked handoff per root is supported. Further handoffs from that branch are blocked. Independent conversations remain independent.
